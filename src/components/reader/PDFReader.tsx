@@ -706,11 +706,12 @@ export function PDFReader({
 
     try {
       setIsQuickCapturing(true);
-      const result = await renderMultiPageScreenshot(
+      const blobPromise = renderMultiPageScreenshot(
         pdfDoc,
         selectedPages,
         {
           scale: 2.0,
+          rotation,
           layout: 'vertical',
           theme: 'original',
           currentReaderTheme: currentTheme,
@@ -718,9 +719,13 @@ export function PDFReader({
           showBookTitle: true,
         },
         book.title
-      );
+      ).then((result) => {
+        result.canvas.width = 0;
+        result.canvas.height = 0;
+        return result.blob;
+      });
 
-      await copyScreenshotToClipboard(result.blob);
+      await copyScreenshotToClipboard(blobPromise);
       setToast({
         message: `✓ Copied ${selectedPages.length} ${
           selectedPages.length === 1 ? 'page' : 'pages'
@@ -736,7 +741,7 @@ export function PDFReader({
     } finally {
       setIsQuickCapturing(false);
     }
-  }, [pdfDoc, selectedPages, currentTheme, book.title]);
+  }, [pdfDoc, selectedPages, rotation, currentTheme, book.title]);
 
   const handleOpenScreenshotModal = useCallback(() => {
     if (selectedPages.length === 0) {
@@ -1217,6 +1222,7 @@ export function PDFReader({
         totalPages={book.totalPages}
         initialSelectedPages={selectedPages}
         currentReaderTheme={currentTheme}
+        rotation={rotation}
         onCopySuccess={(msg) => setToast({ message: msg, type: 'success' })}
       />
 

@@ -133,26 +133,47 @@ class CachedRangeTransport extends pdfjsLib.PDFDataRangeTransport {
       }
     }
 
-    // 2. Fetch ONLY this byte slice over HTTP 206 Partial Content
+    // 2. Fetch ONLY this byte slice over HTTP 206 Partial Content (with retry for transient network drops)
     const inclusiveEnd = Math.max(begin, end - 1);
-    const res = await fetch(this.url, {
-      headers: {
-        ...this.headers,
-        Range: `bytes=${begin}-${inclusiveEnd}`,
-      },
-      signal: this.abortController.signal,
-    });
+    let lastErr: unknown = null;
+    let buf: ArrayBuffer | null = null;
+    let status = 206;
 
-    if (!res.ok && res.status !== 206) {
-      throw new Error(`Range request failed: HTTP ${res.status}`);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch(this.url, {
+          headers: {
+            ...this.headers,
+            Range: `bytes=${begin}-${inclusiveEnd}`,
+          },
+          signal: this.abortController.signal,
+        });
+
+        if (!res.ok && res.status !== 206) {
+          throw new Error(`Range request failed: HTTP ${res.status}`);
+        }
+
+        status = res.status;
+        buf = await res.arrayBuffer();
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (this.abortController.signal.aborted || attempt === 2) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+      }
     }
 
-    const buf = await res.arrayBuffer();
+    if (!buf) {
+      throw lastErr || new Error('Range request returned empty response');
+    }
+
     let chunk = new Uint8Array(buf);
 
     // Guard in case an upstream static server ignored Range and returned 200 full body
     const expectedLen = end - begin;
-    if (res.status === 200 && chunk.byteLength > expectedLen) {
+    if (status === 200 && chunk.byteLength > expectedLen) {
       chunk = chunk.slice(begin, end);
     }
 

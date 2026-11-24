@@ -34,6 +34,7 @@ interface ScreenshotModalProps {
   totalPages: number;
   initialSelectedPages?: number[];
   currentReaderTheme: string;
+  rotation?: number;
   onCopySuccess?: (message: string) => void;
 }
 
@@ -46,6 +47,7 @@ export function ScreenshotModal({
   totalPages,
   initialSelectedPages = [],
   currentReaderTheme,
+  rotation = 0,
   onCopySuccess,
 }: ScreenshotModalProps) {
   // Page selection state
@@ -73,19 +75,41 @@ export function ScreenshotModal({
   const [isExporting, setIsExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Initialize selected pages when modal opens
+  // Race-condition & staleness guards so Copy/Download NEVER uses an outdated or lower-res preview blob
+  const renderSeqRef = useRef(0);
+  const renderedConfigKeyRef = useRef<string>('');
+  const inFlightRenderRef = useRef<{
+    key: string;
+    promise: Promise<{ canvas: HTMLCanvasElement; blob: Blob }>;
+  } | null>(null);
+
+  const currentConfigKey = `${selectedPages.join(',')}|${scale}|${rotation}|${layout}|${theme}|${currentReaderTheme}|${showPageNumbers}|${showBookTitle}`;
+
+  // Initialize selected pages and invalidate any stale preview when modal opens
   useEffect(() => {
     if (isOpen) {
       const initial =
         initialSelectedPages.length > 0
           ? Array.from(new Set(initialSelectedPages)).sort((a, b) => a - b)
           : [currentPage];
+      renderSeqRef.current++;
+      renderedConfigKeyRef.current = '';
+      inFlightRenderRef.current = null;
+      setPreviewBlob(null);
+      setPreviewDimensions(null);
       setSelectedPages(initial);
       setRangeInput(formatPageList(initial));
       setIsCopied(false);
       setError(null);
     }
   }, [isOpen, initialSelectedPages, currentPage]);
+
+  // Immediately invalidate cached previewBlob whenever configuration changes
+  useEffect(() => {
+    if (renderedConfigKeyRef.current && renderedConfigKeyRef.current !== currentConfigKey) {
+      setPreviewBlob(null);
+    }
+  }, [currentConfigKey]);
 
   // Handle range input change
   const handleRangeInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -137,6 +161,9 @@ export function ScreenshotModal({
   };
 
   const handleClearAll = () => {
+    renderSeqRef.current++;
+    renderedConfigKeyRef.current = '';
+    inFlightRenderRef.current = null;
     setSelectedPages([]);
     setRangeInput('');
     setPreviewBlob(null);
@@ -144,14 +171,24 @@ export function ScreenshotModal({
     setPreviewDimensions(null);
   };
 
-  // Generate composite preview
-  const generatePreview = useCallback(async () => {
+  // Generate composite preview with strict sequence versioning
+  const generatePreview = useCallback(async (): Promise<Blob | null> => {
     if (!pdfDoc || selectedPages.length === 0) {
+      renderedConfigKeyRef.current = '';
       setPreviewBlob(null);
       setPreviewDataUrl(null);
       setPreviewDimensions(null);
-      return;
+      return null;
     }
+
+    // Reuse in-flight render if already running for the exact same configuration
+    if (inFlightRenderRef.current && inFlightRenderRef.current.key === currentConfigKey) {
+      const existing = await inFlightRenderRef.current.promise;
+      return existing.blob;
+    }
+
+    const seq = ++renderSeqRef.current;
+    const targetKey = currentConfigKey;
 
     try {
       setIsExporting(true);
@@ -159,6 +196,7 @@ export function ScreenshotModal({
 
       const options: ScreenshotOptions = {
         scale,
+        rotation,
         layout,
         theme,
         currentReaderTheme,
@@ -166,50 +204,77 @@ export function ScreenshotModal({
         showBookTitle,
       };
 
-      const result = await renderMultiPageScreenshot(
+      const renderPromise = renderMultiPageScreenshot(
         pdfDoc,
         selectedPages,
         options,
         bookTitle,
-        (p) => setProgress(p)
+        (p) => {
+          if (renderSeqRef.current === seq) {
+            setProgress(p);
+          }
+        }
       );
 
-      setPreviewBlob(result.blob);
-      setPreviewDimensions({ width: result.canvas.width, height: result.canvas.height });
+      inFlightRenderRef.current = { key: targetKey, promise: renderPromise };
+      const result = await renderPromise;
 
-      const url = URL.createObjectURL(result.blob);
-      setPreviewDataUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return url;
-      });
+      // Only commit preview state if this render was not superseded by a newer change
+      if (renderSeqRef.current === seq) {
+        renderedConfigKeyRef.current = targetKey;
+        setPreviewBlob(result.blob);
+        setPreviewDimensions({ width: result.canvas.width, height: result.canvas.height });
+
+        const url = URL.createObjectURL(result.blob);
+        setPreviewDataUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return url;
+        });
+      }
+
+      // Free the masterCanvas element now that the PNG Blob has been encoded
+      result.canvas.width = 0;
+      result.canvas.height = 0;
+
+      return result.blob;
     } catch (err: any) {
-      console.error('Screenshot generation failed:', err);
-      setError(err?.message || 'Failed to render screenshot');
+      if (renderSeqRef.current === seq) {
+        console.error('Screenshot generation failed:', err);
+        setError(err?.message || 'Failed to render screenshot');
+      }
+      throw err;
     } finally {
-      setIsExporting(false);
-      setProgress({ total: 0, current: 0, status: 'idle' });
+      if (inFlightRenderRef.current?.key === targetKey) {
+        inFlightRenderRef.current = null;
+      }
+      if (renderSeqRef.current === seq) {
+        setIsExporting(false);
+        setProgress({ total: 0, current: 0, status: 'idle' });
+      }
     }
   }, [
     pdfDoc,
     selectedPages,
     scale,
+    rotation,
     layout,
     theme,
     currentReaderTheme,
     showPageNumbers,
     showBookTitle,
     bookTitle,
+    currentConfigKey,
   ]);
 
   // Automatically update preview when relevant options or selected pages change
   useEffect(() => {
     if (isOpen && pdfDoc && selectedPages.length > 0) {
       const debounceTimer = setTimeout(() => {
-        generatePreview();
-      }, 250);
+        generatePreview().catch(() => {});
+      }, 120);
       return () => clearTimeout(debounceTimer);
     }
-  }, [isOpen, selectedPages, scale, layout, theme, showPageNumbers, showBookTitle, generatePreview]);
+  }, [isOpen, currentConfigKey, pdfDoc, selectedPages.length, generatePreview]);
 
   // Clean up object URLs on unmount
   useEffect(() => {
@@ -226,27 +291,19 @@ export function ScreenshotModal({
       setIsExporting(true);
       setError(null);
 
-      let blobToCopy = previewBlob;
-      if (!blobToCopy) {
-        const options: ScreenshotOptions = {
-          scale,
-          layout,
-          theme,
-          currentReaderTheme,
-          showPageNumbers,
-          showBookTitle,
-        };
-        const result = await renderMultiPageScreenshot(
-          pdfDoc,
-          selectedPages,
-          options,
-          bookTitle,
-          (p) => setProgress(p)
-        );
-        blobToCopy = result.blob;
+      const isPreviewFresh =
+        previewBlob !== null && renderedConfigKeyRef.current === currentConfigKey;
+
+      if (isPreviewFresh && previewBlob) {
+        await copyScreenshotToClipboard(previewBlob);
+      } else {
+        const freshBlobPromise = generatePreview().then((b) => {
+          if (!b) throw new Error('Failed to generate screenshot blob');
+          return b;
+        });
+        await copyScreenshotToClipboard(freshBlobPromise);
       }
 
-      await copyScreenshotToClipboard(blobToCopy);
       setIsCopied(true);
       const msg = `Copied ${selectedPages.length} ${
         selectedPages.length === 1 ? 'page' : 'pages'
@@ -270,24 +327,15 @@ export function ScreenshotModal({
       setIsExporting(true);
       setError(null);
 
-      let blobToDownload = previewBlob;
+      const isPreviewFresh =
+        previewBlob !== null && renderedConfigKeyRef.current === currentConfigKey;
+
+      let blobToDownload = isPreviewFresh ? previewBlob : null;
       if (!blobToDownload) {
-        const options: ScreenshotOptions = {
-          scale,
-          layout,
-          theme,
-          currentReaderTheme,
-          showPageNumbers,
-          showBookTitle,
-        };
-        const result = await renderMultiPageScreenshot(
-          pdfDoc,
-          selectedPages,
-          options,
-          bookTitle,
-          (p) => setProgress(p)
-        );
-        blobToDownload = result.blob;
+        blobToDownload = await generatePreview();
+      }
+      if (!blobToDownload) {
+        throw new Error('Failed to generate screenshot for download');
       }
 
       const cleanBookName = bookTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 30);
