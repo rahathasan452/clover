@@ -12,9 +12,7 @@ import {
   Hash,
   Palette,
   Eye,
-  CheckSquare,
-  Square,
-  Maximize2,
+  AlertTriangle,
 } from 'lucide-react';
 import { Modal } from '../common/Modal';
 import { ScreenshotLayout, ScreenshotTheme, ScreenshotOptions, CaptureProgress } from '../../types/screenshot';
@@ -78,10 +76,19 @@ export function ScreenshotModal({
   // Race-condition & staleness guards so Copy/Download NEVER uses an outdated or lower-res preview blob
   const renderSeqRef = useRef(0);
   const renderedConfigKeyRef = useRef<string>('');
+  const previewUrlRef = useRef<string | null>(null);
   const inFlightRenderRef = useRef<{
     key: string;
     promise: Promise<{ canvas: HTMLCanvasElement; blob: Blob }>;
   } | null>(null);
+
+  const setManagedPreviewUrl = useCallback((nextUrl: string | null) => {
+    if (previewUrlRef.current && previewUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(previewUrlRef.current);
+    }
+    previewUrlRef.current = nextUrl;
+    setPreviewDataUrl(nextUrl);
+  }, []);
 
   const currentConfigKey = `${selectedPages.join(',')}|${scale}|${rotation}|${layout}|${theme}|${currentReaderTheme}|${showPageNumbers}|${showBookTitle}`;
 
@@ -167,7 +174,7 @@ export function ScreenshotModal({
     setSelectedPages([]);
     setRangeInput('');
     setPreviewBlob(null);
-    setPreviewDataUrl(null);
+    setManagedPreviewUrl(null);
     setPreviewDimensions(null);
   };
 
@@ -176,7 +183,7 @@ export function ScreenshotModal({
     if (!pdfDoc || selectedPages.length === 0) {
       renderedConfigKeyRef.current = '';
       setPreviewBlob(null);
-      setPreviewDataUrl(null);
+      setManagedPreviewUrl(null);
       setPreviewDimensions(null);
       return null;
     }
@@ -224,12 +231,7 @@ export function ScreenshotModal({
         renderedConfigKeyRef.current = targetKey;
         setPreviewBlob(result.blob);
         setPreviewDimensions({ width: result.canvas.width, height: result.canvas.height });
-
-        const url = URL.createObjectURL(result.blob);
-        setPreviewDataUrl((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
-          return url;
-        });
+        setManagedPreviewUrl(URL.createObjectURL(result.blob));
       }
 
       // Free the masterCanvas element now that the PNG Blob has been encoded
@@ -264,6 +266,7 @@ export function ScreenshotModal({
     showBookTitle,
     bookTitle,
     currentConfigKey,
+    setManagedPreviewUrl,
   ]);
 
   // Automatically update preview when relevant options or selected pages change
@@ -276,12 +279,15 @@ export function ScreenshotModal({
     }
   }, [isOpen, currentConfigKey, pdfDoc, selectedPages.length, generatePreview]);
 
-  // Clean up object URLs on unmount
+  // Clean up object URLs strictly on unmount
   useEffect(() => {
     return () => {
-      if (previewDataUrl) URL.revokeObjectURL(previewDataUrl);
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
     };
-  }, [previewDataUrl]);
+  }, []);
 
   // Action: Copy to Clipboard
   const handleCopyToClipboard = async () => {
@@ -359,7 +365,7 @@ export function ScreenshotModal({
         {/* Left Side: Controls & Page Selection */}
         <div className="w-full lg:w-[48%] flex flex-col gap-4 overflow-y-auto pr-1">
           {/* Page Range Input & Presets */}
-          <div className="p-4 rounded-2xl bg-white/5 border border-subtle flex flex-col gap-3">
+          <div className="p-4 rounded-2xl bg-surface-elevated/50 border border-subtle flex flex-col gap-3">
             <div className="flex items-center justify-between">
               <label className="text-xs font-semibold text-main flex items-center gap-1.5">
                 <Hash className="w-3.5 h-3.5 text-sky-400" />
@@ -634,8 +640,9 @@ export function ScreenshotModal({
               <div className="p-4 text-center max-w-sm">
                 <p className="text-xs text-rose-400 mb-2 font-medium">{error}</p>
                 <button
+                  type="button"
                   onClick={generatePreview}
-                  className="px-3 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-main"
+                  className="px-3 py-1 rounded-lg bg-surface-elevated hover:bg-surface border border-subtle text-xs font-semibold text-main"
                 >
                   Retry Render
                 </button>
@@ -656,6 +663,16 @@ export function ScreenshotModal({
           </div>
         </div>
       </div>
+
+      {/* Large selection performance notice */}
+      {selectedPages.length > 25 && (
+        <div className="mt-4 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+          <span>
+            Capturing {selectedPages.length} pages at once: browser 2D canvas limits may downscale the composite image slightly for memory safety.
+          </span>
+        </div>
+      )}
 
       {/* Modal Bottom Actions */}
       <div className="mt-6 pt-4 border-t border-subtle flex flex-wrap items-center justify-between gap-3">

@@ -6,14 +6,29 @@ import { Target, ChevronRight, Sparkles, Type } from 'lucide-react';
 interface SearchResultItemProps {
   hit: SearchHit;
   query: string;
+  isSelected?: boolean;
+  itemRef?: (el: HTMLDivElement | null) => void;
   onSelectHit: (hit: SearchHit) => void;
 }
 
-export function SearchResultItem({ hit, query, onSelectHit }: SearchResultItemProps) {
+export function SearchResultItem({
+  hit,
+  query,
+  isSelected = false,
+  itemRef,
+  onSelectHit,
+}: SearchResultItemProps) {
   return (
     <div
+      ref={itemRef}
+      role="option"
+      aria-selected={isSelected}
       onClick={() => onSelectHit(hit)}
-      className="group p-3.5 rounded-xl bg-surface hover:bg-sky-500/10 border border-subtle hover:border-sky-500/50 transition-all cursor-pointer space-y-2 shadow-xs"
+      className={`group p-3.5 rounded-xl border transition-all cursor-pointer space-y-2 shadow-xs ${
+        isSelected
+          ? 'bg-sky-500/15 border-sky-500 ring-1 ring-sky-500/40'
+          : 'bg-surface hover:bg-sky-500/10 border-subtle hover:border-sky-500/50'
+      }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">

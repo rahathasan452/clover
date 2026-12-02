@@ -1,6 +1,7 @@
 import React from 'react';
-import { Search, BookOpen, Sun, Moon, Cloud, ArrowLeft, Coffee, Sparkles, Plus } from 'lucide-react';
+import { Search, BookOpen, Cloud, Plus } from 'lucide-react';
 import { ReaderTheme } from '../../types/reader';
+import { ThemeSwitcher } from './ThemeSwitcher';
 
 interface NavbarProps {
   currentTheme: ReaderTheme;
@@ -8,10 +9,7 @@ interface NavbarProps {
   onOpenSearch: () => void;
   onOpenHFModal: () => void;
   onOpenStudio?: () => void;
-  activeBookTitle?: string | null;
-  onBackToLibrary?: () => void;
   totalBooks?: number;
-  totalIndexed?: number;
 }
 
 export function Navbar({
@@ -20,48 +18,30 @@ export function Navbar({
   onOpenSearch,
   onOpenHFModal,
   onOpenStudio,
-  activeBookTitle,
-  onBackToLibrary,
   totalBooks = 0,
 }: NavbarProps) {
-  const isReading = Boolean(activeBookTitle);
-
   return (
     <header className="sticky top-0 z-40 w-full glass-panel border-b border-subtle backdrop-blur-xl">
       <div className="max-w-7xl mx-auto px-2.5 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-4">
-        {/* Left: Brand or Back Button */}
-        <div className="flex items-center gap-3">
-          {isReading ? (
-            <button
-              onClick={onBackToLibrary}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-sky-500/10 text-main border border-subtle hover:border-sky-500/30 transition-colors text-xs font-medium"
-            >
-              <ArrowLeft className="w-3.5 h-3.5 text-sky-400" />
-              <span>Library</span>
-            </button>
-          ) : (
-            <div className="flex items-center gap-2.5 shrink-0">
-              <div className="w-8 h-8 rounded-lg bg-sky-500 flex items-center justify-center shadow-md shadow-sky-500/25 shrink-0">
-                <BookOpen className="w-4 h-4 text-slate-950" />
-              </div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm font-bold text-main tracking-tight">Clover</h1>
-                <span className="hidden sm:inline text-[11px] text-muted font-medium whitespace-nowrap">({totalBooks} books)</span>
-              </div>
-            </div>
-          )}
-
-          {isReading && (
-            <div className="hidden md:block max-w-md truncate text-xs font-medium text-main border-l border-subtle pl-3">
-              {activeBookTitle}
-            </div>
-          )}
+        {/* Left: Brand */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="w-8 h-8 rounded-lg bg-sky-500 flex items-center justify-center shadow-md shadow-sky-500/25 shrink-0">
+            <BookOpen className="w-4 h-4 text-slate-950" />
+          </div>
+          <div className="flex items-center gap-2">
+            <h1 className="text-sm font-bold text-main tracking-tight">Clover</h1>
+            <span className="hidden sm:inline text-[11px] text-muted font-medium whitespace-nowrap">
+              ({totalBooks} books)
+            </span>
+          </div>
         </div>
 
         {/* Center: Global Search Trigger */}
         <div className="flex-1 max-w-lg mx-1 sm:mx-2 min-w-0">
           <button
+            type="button"
             onClick={onOpenSearch}
+            aria-label="Search across all books"
             className="w-full flex items-center justify-between gap-2 px-2.5 sm:px-3.5 py-1.5 rounded-xl bg-surface border border-subtle hover:border-sky-500/40 text-muted hover:text-main transition-all group text-xs shadow-sm"
           >
             <div className="flex items-center gap-2 min-w-0">
@@ -83,7 +63,9 @@ export function Navbar({
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {onOpenStudio && (
             <button
+              type="button"
               onClick={onOpenStudio}
+              aria-label="Add Book Studio"
               title="1-Click Add Book, Auto-Tag, Linearize & Vectorize Studio"
               className="px-2.5 py-1.5 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-600 dark:text-sky-300 transition-colors flex items-center gap-1.5 text-xs font-semibold shrink-0"
             >
@@ -93,60 +75,16 @@ export function Navbar({
           )}
 
           <button
+            type="button"
             onClick={onOpenHFModal}
+            aria-label="Cloud Storage Settings"
             title="Cloud Storage Settings"
             className="p-1.5 rounded-xl bg-surface hover:bg-surface-elevated border border-subtle hover:border-sky-500/30 text-muted hover:text-main transition-colors shadow-sm"
           >
             <Cloud className="w-4 h-4 text-sky-500" />
           </button>
 
-          {/* Theme Selector */}
-          <div className="flex items-center p-0.5 rounded-xl bg-surface border border-subtle shadow-sm">
-            <button
-              onClick={() => onThemeChange('dark')}
-              title="Dark"
-              className={`p-1 rounded-lg transition-all ${
-                currentTheme === 'dark'
-                  ? 'bg-sky-600 text-white shadow-sm'
-                  : 'text-muted hover:text-main'
-              }`}
-            >
-              <Moon className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={() => onThemeChange('sepia')}
-              title="Sepia"
-              className={`p-1 rounded-lg transition-all ${
-                currentTheme === 'sepia'
-                  ? 'bg-amber-600 text-white shadow-sm'
-                  : 'text-muted hover:text-main'
-              }`}
-            >
-              <Coffee className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={() => onThemeChange('oled')}
-              title="OLED"
-              className={`p-1 rounded-lg transition-all ${
-                currentTheme === 'oled'
-                  ? 'bg-zinc-800 text-sky-400 shadow-sm'
-                  : 'text-muted hover:text-main'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={() => onThemeChange('light')}
-              title="Light"
-              className={`p-1 rounded-lg transition-all ${
-                currentTheme === 'light'
-                  ? 'bg-blue-600 text-white shadow-sm'
-                  : 'text-muted hover:text-main'
-              }`}
-            >
-              <Sun className="w-3.5 h-3.5" />
-            </button>
-          </div>
+          <ThemeSwitcher currentTheme={currentTheme} onThemeChange={onThemeChange} />
         </div>
       </div>
     </header>

@@ -77,6 +77,10 @@ export const PDFPage = memo(function PDFPage({
         } catch {}
         textLayerTaskRef.current = null;
       }
+      if (canvasRef.current) {
+        canvasRef.current.width = 0;
+        canvasRef.current.height = 0;
+      }
       if (isRendered) {
         setIsRendered(false);
         lastRenderedScaleRef.current = null;
@@ -88,6 +92,13 @@ export const PDFPage = memo(function PDFPage({
     }
   }, [shouldRender, isRendered]);
 
+  // Notify scheduler without cancelling active render when page becomes active
+  useEffect(() => {
+    if (isActivePage && isRendered) {
+      scheduler.markPageRendered(pageNumber);
+    }
+  }, [isActivePage, isRendered, pageNumber, scheduler]);
+
   // Schedule prioritized canvas render ONLY when inside active reading window
   useEffect(() => {
     if (!shouldRender || !canvasRef.current) return;
@@ -97,7 +108,6 @@ export const PDFPage = memo(function PDFPage({
       lastRenderedScaleRef.current === scale &&
       lastRenderedRotationRef.current === rotation
     ) {
-      if (isActivePage) scheduler.markPageRendered(pageNumber);
       return;
     }
 
@@ -134,7 +144,7 @@ export const PDFPage = memo(function PDFPage({
       isEffectActive = false;
       task.cancel();
     };
-  }, [pdfDoc, scheduler, pageNumber, scale, rotation, shouldRender, isActivePage]);
+  }, [pdfDoc, scheduler, pageNumber, scale, rotation, shouldRender]);
 
   // Render High-Precision Edge Selectable Text Layer over canvas
   useEffect(() => {
@@ -216,6 +226,9 @@ export const PDFPage = memo(function PDFPage({
   return (
     <div
       id={`pdf-page-${pageNumber}`}
+      onClick={() => {
+        if (selectedHighlightId) setSelectedHighlightId(null);
+      }}
       style={{
         width: `${Math.round(boxWidth)}px`,
         height: `${Math.round(boxHeight)}px`,
@@ -268,7 +281,11 @@ export const PDFPage = memo(function PDFPage({
 
       {/* 4. OCR Search Highlighting Overlay */}
       {shouldRender && highlightBboxes.length > 0 && (
-        <BBoxHighlightOverlay bboxes={highlightBboxes} isActivePage={isActivePage} />
+        <BBoxHighlightOverlay
+          bboxes={highlightBboxes}
+          rotation={rotation}
+          isActivePage={isActivePage}
+        />
       )}
 
       {/* 5. User Highlights Overlay */}
@@ -296,7 +313,7 @@ export const PDFPage = memo(function PDFPage({
                       e.stopPropagation();
                       setSelectedHighlightId((prev) => (prev === hl.id ? null : hl.id));
                     }}
-                    title={`Highlighted: "${hl.text.slice(0, 45)}..." — Click to delete`}
+                    title={`Highlighted: "${hl.text.slice(0, 45)}${hl.text.length > 45 ? '…' : ''}" — Click to delete`}
                     className={`absolute rounded-xs cursor-pointer pointer-events-auto transition-colors ${
                       bgClasses[hl.color] || bgClasses.yellow
                     }`}
@@ -308,7 +325,7 @@ export const PDFPage = memo(function PDFPage({
                       left: `${Math.min(85, Math.max(5, hl.rects[0].x * 100))}%`,
                       top: `${Math.max(2, hl.rects[0].y * 100 - 5)}%`,
                     }}
-                    className="absolute z-30 pointer-events-auto -translate-y-full flex items-center gap-1.5 p-1 rounded-xl bg-slate-950/95 text-white border border-white/20 shadow-2xl animate-fadeIn select-none"
+                    className="absolute z-30 pointer-events-auto -translate-y-full flex items-center gap-1.5 p-1 rounded-xl bg-slate-950/95 text-white border border-white/20 shadow-2xl animate-fade-in select-none"
                   >
                     <button
                       type="button"

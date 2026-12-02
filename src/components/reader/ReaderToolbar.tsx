@@ -8,10 +8,6 @@ import {
   ChevronRight,
   Search,
   ArrowLeft,
-  Moon,
-  Sun,
-  Coffee,
-  Sparkles,
   Camera,
   DownloadCloud,
   CheckCircle2,
@@ -27,6 +23,7 @@ import {
 } from 'lucide-react';
 import { ViewMode, ReaderTheme } from '../../types/reader';
 import { StreamStats } from '../../services/pdfService';
+import { ThemeSwitcher } from '../common/ThemeSwitcher';
 
 interface ReaderToolbarProps {
   bookTitle: string;
@@ -52,7 +49,6 @@ interface ReaderToolbarProps {
   onToggleBookmark: () => void;
   onToggleOfflineSave?: () => void;
   onToggleSelectionMode?: () => void;
-  onOpenScreenshotModal?: () => void;
   onOpenSearch: () => void;
   onBackToLibrary: () => void;
   onEditBook?: () => void;
@@ -108,6 +104,9 @@ export function ReaderToolbar({
       setInputPage(String(currentPage));
     }
   };
+
+  const progressPct =
+    totalPages > 0 ? Math.min(100, Math.max(0, Math.round((currentPage / totalPages) * 100))) : 0;
 
   return (
     <header className="shrink-0 relative z-30 w-full glass-panel border-b border-subtle backdrop-blur-xl">
@@ -379,44 +378,7 @@ export function ReaderToolbar({
             </button>
 
             {/* Theme Selector */}
-            <div className="flex items-center p-0.5 rounded-xl bg-surface border border-subtle shadow-xs">
-              <button
-                onClick={() => onThemeChange('dark')}
-                title="Night Mode (Slate Charcoal)"
-                className={`p-1 rounded-lg transition-all ${
-                  currentTheme === 'dark' ? 'bg-sky-600 text-white shadow' : 'text-muted hover:text-main'
-                }`}
-              >
-                <Moon className="w-3 h-3" />
-              </button>
-              <button
-                onClick={() => onThemeChange('sepia')}
-                title="Sepia Mode (Warm Paper)"
-                className={`p-1 rounded-lg transition-all ${
-                  currentTheme === 'sepia' ? 'bg-amber-600 text-white shadow' : 'text-muted hover:text-main'
-                }`}
-              >
-                <Coffee className="w-3 h-3" />
-              </button>
-              <button
-                onClick={() => onThemeChange('oled')}
-                title="OLED Mode (Pitch Black)"
-                className={`p-1 rounded-lg transition-all ${
-                  currentTheme === 'oled' ? 'bg-zinc-800 text-sky-400 border border-sky-500/30 shadow' : 'text-muted hover:text-main'
-                }`}
-              >
-                <Sparkles className="w-3 h-3" />
-              </button>
-              <button
-                onClick={() => onThemeChange('light')}
-                title="Day Mode (Soft Paper White)"
-                className={`p-1 rounded-lg transition-all ${
-                  currentTheme === 'light' ? 'bg-blue-600 text-white shadow' : 'text-muted hover:text-main'
-                }`}
-              >
-                <Sun className="w-3 h-3" />
-              </button>
-            </div>
+            <ThemeSwitcher currentTheme={currentTheme} onThemeChange={onThemeChange} size="sm" />
           </div>
 
           {/* Mobile Controls Menu Toggle (< md) */}
@@ -500,7 +462,7 @@ export function ReaderToolbar({
             <div className="flex items-center gap-1 p-0.5 rounded-xl bg-surface-elevated border border-subtle">
               <button
                 type="button"
-                onClick={() => onZoomChange(Math.max(0.35, scale - 0.12))}
+                onClick={() => onZoomChange(Math.max(0.35, scale - 0.15))}
                 className="p-1.5 rounded-lg text-main"
                 title="Zoom Out"
               >
@@ -516,7 +478,7 @@ export function ReaderToolbar({
               </button>
               <button
                 type="button"
-                onClick={() => onZoomChange(Math.min(3.0, scale + 0.12))}
+                onClick={() => onZoomChange(Math.min(3.0, scale + 0.15))}
                 className="p-1.5 rounded-lg text-main"
                 title="Zoom In"
               >
@@ -581,58 +543,32 @@ export function ReaderToolbar({
                       : 'bg-surface-elevated border-subtle text-main'
                   }`}
                 >
-                  <Camera className="w-3.5 h-3.5 text-sky-500" />
+                  <Camera
+                    className={`w-3.5 h-3.5 ${isSelectionMode ? 'text-slate-950' : 'text-sky-500'}`}
+                  />
                   <span>Snap</span>
                 </button>
               )}
             </div>
 
             {/* Theme Selector */}
-            <div className="flex items-center p-0.5 rounded-xl bg-surface-elevated border border-subtle">
-              <button
-                type="button"
-                onClick={() => onThemeChange('dark')}
-                className={`p-1.5 rounded-lg ${
-                  currentTheme === 'dark' ? 'bg-sky-600 text-white' : 'text-muted'
-                }`}
-                title="Dark"
-              >
-                <Moon className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onThemeChange('sepia')}
-                className={`p-1.5 rounded-lg ${
-                  currentTheme === 'sepia' ? 'bg-amber-600 text-white' : 'text-muted'
-                }`}
-                title="Sepia"
-              >
-                <Coffee className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onThemeChange('oled')}
-                className={`p-1.5 rounded-lg ${
-                  currentTheme === 'oled' ? 'bg-zinc-800 text-sky-400' : 'text-muted'
-                }`}
-                title="OLED"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onThemeChange('light')}
-                className={`p-1.5 rounded-lg ${
-                  currentTheme === 'light' ? 'bg-blue-600 text-white' : 'text-muted'
-                }`}
-                title="Day"
-              >
-                <Sun className="w-3.5 h-3.5" />
-              </button>
-            </div>
+            <ThemeSwitcher
+              currentTheme={currentTheme}
+              onThemeChange={onThemeChange}
+              size="sm"
+              surfaceClass="bg-surface-elevated"
+            />
           </div>
         </div>
       )}
+
+      {/* Subtle 2px Reading Progress Bar */}
+      <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-subtle/30 pointer-events-none">
+        <div
+          className="h-full bg-sky-500 transition-all duration-300"
+          style={{ width: `${progressPct}%` }}
+        />
+      </div>
     </header>
   );
 }

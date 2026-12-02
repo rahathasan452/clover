@@ -10,18 +10,35 @@ export interface HFConfig {
 
 export const DEFAULT_HF_REPO = 'learner20011/CloverTexts-Data';
 
+function safeGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
+}
+
 export function getHFConfig(): HFConfig {
-  const hfRepo = localStorage.getItem(HF_REPO_KEY) || DEFAULT_HF_REPO;
-  const hfToken = localStorage.getItem(HF_TOKEN_KEY) || '';
-  const source =
-    (localStorage.getItem(DATA_SOURCE_KEY) as 'hf' | 'local') || (hfRepo ? 'hf' : 'local');
+  const hfRepo = safeGet(HF_REPO_KEY) || DEFAULT_HF_REPO;
+  const hfToken = safeGet(HF_TOKEN_KEY) || '';
+  const rawSource = safeGet(DATA_SOURCE_KEY);
+  const source: 'hf' | 'local' =
+    rawSource === 'local' || rawSource === 'hf' ? rawSource : hfRepo ? 'hf' : 'local';
   return { hfRepo, hfToken, source };
 }
 
 export function saveHFConfig(config: Partial<HFConfig>): void {
-  if (config.hfRepo !== undefined) localStorage.setItem(HF_REPO_KEY, config.hfRepo.trim());
-  if (config.hfToken !== undefined) localStorage.setItem(HF_TOKEN_KEY, config.hfToken.trim());
-  if (config.source !== undefined) localStorage.setItem(DATA_SOURCE_KEY, config.source);
+  if (config.hfRepo !== undefined) safeSet(HF_REPO_KEY, config.hfRepo.trim());
+  if (config.hfToken !== undefined) safeSet(HF_TOKEN_KEY, config.hfToken.trim());
+  if (config.source !== undefined) safeSet(DATA_SOURCE_KEY, config.source);
 }
 
 export function resolveLocalPath(relativePath: string): string {

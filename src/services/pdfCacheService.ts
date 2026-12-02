@@ -1,8 +1,11 @@
+import { del } from 'idb-keyval';
+
 const DB_NAME = 'clover_pdf_cache_v1';
 const DB_VERSION = 1;
 const STORE_CHUNKS = 'chunks';
 const STORE_BOOKS = 'books';
 const OFFLINE_INDEX_KEY = 'clover_offline_books_v1';
+export const CLOUD_INDEX_IDB_KEY = 'clover_cloud_index_v3';
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -215,3 +218,119 @@ export async function setCachedFileLength(bookId: string, totalLength: number): 
   }
 }
 
+export async function clearBookRangeCache(bookId: string): Promise<void> {
+  if (!bookId) return;
+  try {
+    const db = await openCacheDB();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_CHUNKS, 'readwrite');
+      const store = tx.objectStore(STORE_CHUNKS);
+      const req = store.openCursor();
+      const chunkPrefix = `chunk:${bookId}:`;
+      const metaKey = `meta:${bookId}`;
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const key = String(cursor.key);
+        if (key === metaKey || key.startsWith(chunkPrefix)) {
+          cursor.delete();
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+export interface CacheStats {
+  offlineBooksCount: number;
+  offlineBytes: number;
+  rangeChunksCount: number;
+  rangeChunksBytes: number;
+}
+
+export async function getCacheStats(): Promise<CacheStats> {
+  const stats: CacheStats = {
+    offlineBooksCount: 0,
+    offlineBytes: 0,
+    rangeChunksCount: 0,
+    rangeChunksBytes: 0,
+  };
+  try {
+    const db = await openCacheDB();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction([STORE_BOOKS, STORE_CHUNKS], 'readonly');
+
+      const booksReq = tx.objectStore(STORE_BOOKS).openCursor();
+      booksReq.onsuccess = () => {
+        const cursor = booksReq.result;
+        if (!cursor) return;
+        stats.offlineBooksCount++;
+        const val = cursor.value;
+        stats.offlineBytes += Number(val?.size || val?.buffer?.byteLength || 0);
+        cursor.continue();
+      };
+
+      const chunksReq = tx.objectStore(STORE_CHUNKS).openCursor();
+      chunksReq.onsuccess = () => {
+        const cursor = chunksReq.result;
+        if (!cursor) return;
+        const key = String(cursor.key);
+        if (key.startsWith('chunk:')) {
+          stats.rangeChunksCount++;
+          const val = cursor.value;
+          if (val instanceof Uint8Array || val instanceof ArrayBuffer) {
+            stats.rangeChunksBytes += val.byteLength;
+          }
+        }
+        cursor.continue();
+      };
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB errors
+  }
+  return stats;
+}
+
+export async function clearAllRangeChunks(): Promise<void> {
+  try {
+    const db = await openCacheDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_CHUNKS, 'readwrite');
+      tx.objectStore(STORE_CHUNKS).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore
+  }
+}
+
+export async function clearAllOfflineBooks(): Promise<void> {
+  try {
+    const db = await openCacheDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_BOOKS, 'readwrite');
+      tx.objectStore(STORE_BOOKS).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore
+  }
+  setOfflineBookIds([]);
+}
+
+export async function clearSearchIndexCache(): Promise<void> {
+  try {
+    await del(CLOUD_INDEX_IDB_KEY);
+  } catch {
+    // Ignore
+  }
+}

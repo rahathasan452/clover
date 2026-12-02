@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Copy,
   Check,
@@ -36,15 +36,31 @@ export function TextSelectionDock({
 }: TextSelectionDockProps) {
   const [copied, setCopied] = useState(false);
   const [showColorPicker, setShowColorPicker] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const cleanText = selectedText.trim();
   if (!cleanText) return null;
+
+  const scheduleCopiedReset = () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
+  };
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(cleanText);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      scheduleCopiedReset();
     } catch {
       const ta = document.createElement('textarea');
       ta.value = cleanText;
@@ -53,7 +69,7 @@ export function TextSelectionDock({
       document.execCommand('copy');
       document.body.removeChild(ta);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      scheduleCopiedReset();
     }
   };
 
@@ -79,7 +95,7 @@ export function TextSelectionDock({
         top: `${Math.max(12, position.top)}px`,
         left: `${Math.max(12, Math.min(window.innerWidth - 300, position.left))}px`,
       }}
-      className="fixed z-50 flex flex-col gap-1.5 animate-fadeIn select-none text-selection-dock"
+      className="fixed z-50 flex flex-col gap-1.5 animate-fade-in select-none text-selection-dock"
     >
       {/* Floating Edge Action Bar */}
       <div className="flex items-center gap-1 p-1 rounded-2xl bg-slate-900/95 dark:bg-zinc-900/95 text-white backdrop-blur-xl border border-white/20 shadow-2xl">
@@ -124,7 +140,7 @@ export function TextSelectionDock({
           {showColorPicker && (
             <div
               onMouseDown={(e) => e.preventDefault()}
-              className="absolute top-full left-0 mt-1.5 p-1.5 rounded-xl bg-slate-950/95 border border-white/20 shadow-xl flex items-center gap-2 z-50 animate-fadeIn"
+              className="absolute top-full left-0 mt-1.5 p-1.5 rounded-xl bg-slate-950/95 border border-white/20 shadow-xl flex items-center gap-2 z-50 animate-fade-in"
             >
               <button
                 type="button"
@@ -158,8 +174,8 @@ export function TextSelectionDock({
           )}
         </div>
 
-        {/* Remove / Erase Highlight Option */}
-        {(hasExistingHighlight || onRemoveHighlight) && (
+        {/* Remove / Erase Highlight Option (Only shown when overlapping an existing highlight) */}
+        {hasExistingHighlight && onRemoveHighlight && (
           <>
             <div className="w-[1px] h-4 bg-white/15" />
             <button

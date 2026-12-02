@@ -1,5 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { ScreenshotOptions, CaptureProgress, ScreenshotTheme } from '../types/screenshot';
+import { ReaderTheme } from '../types/reader';
+import { PDF_THEME_FILTERS, isLightColor } from '../utils/themeFilters';
 
 // Minimum normalized 1.0x base short-side in PDF points so books with small MediaBoxes
 // (e.g. 252x315pt or 336x441pt) always render at high-DPI parity with standard textbooks.
@@ -37,15 +39,7 @@ function applyThemeFilterToCanvas(
     return sourceCanvas;
   }
 
-  let filterString = '';
-  if (resolvedTheme === 'dark') {
-    filterString = 'invert(0.88) hue-rotate(180deg) contrast(1.05) brightness(0.95)';
-  } else if (resolvedTheme === 'oled') {
-    filterString = 'invert(0.92) hue-rotate(180deg) contrast(1.12) brightness(0.9)';
-  } else if (resolvedTheme === 'sepia') {
-    filterString = 'sepia(0.35) contrast(0.96) brightness(0.98)';
-  }
-
+  const filterString = PDF_THEME_FILTERS[resolvedTheme as ReaderTheme] || '';
   if (!filterString) return sourceCanvas;
 
   const filteredCanvas = document.createElement('canvas');
@@ -402,18 +396,13 @@ export async function renderMultiPageScreenshot(
       ctx.save();
       const titleFontSize = Math.max(14, Math.round(18 * (uiScale / 1.5)));
       const subFontSize = Math.max(11, Math.round(13 * (uiScale / 1.5)));
+      const lightBg = isLightColor(bgColor);
 
-      ctx.fillStyle =
-        bgColor === '#ffffff' || bgColor === '#f8f9fa' || bgColor === '#f4ecd8'
-          ? '#0f172a'
-          : '#f8fafc';
+      ctx.fillStyle = lightBg ? '#0f172a' : '#f8fafc';
       ctx.font = `600 ${titleFontSize}px Inter, system-ui, sans-serif`;
       ctx.fillText(bookTitle, padding, padding + titleFontSize);
 
-      ctx.fillStyle =
-        bgColor === '#ffffff' || bgColor === '#f8f9fa' || bgColor === '#f4ecd8'
-          ? '#64748b'
-          : '#94a3b8';
+      ctx.fillStyle = lightBg ? '#64748b' : '#94a3b8';
       ctx.font = `400 ${subFontSize}px Inter, system-ui, sans-serif`;
       const pageRangeText =
         sortedPages.length === 1 ? `Page ${sortedPages[0]}` : `Pages ${sortedPages.join(', ')}`;

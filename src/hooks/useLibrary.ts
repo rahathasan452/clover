@@ -10,13 +10,7 @@ import {
   getBookMetadataOverrides,
   saveBookMetadataOverride,
 } from '../services/storageService';
-
-const STUDIO_PORT = 8088;
-const LOCAL_STUDIO_API =
-  typeof window !== 'undefined' &&
-  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-    ? '/api/studio'
-    : `http://127.0.0.1:${STUDIO_PORT}/api/studio`;
+import { LOCAL_STUDIO_API } from '../services/studioApi';
 
 export function useLibrary() {
   const [books, setBooks] = useState<Book[]>([]);

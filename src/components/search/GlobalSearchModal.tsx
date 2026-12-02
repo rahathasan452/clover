@@ -22,7 +22,7 @@ import {
 } from '../../types/search';
 import { Book } from '../../types/book';
 import { SearchResultItem } from './SearchResultItem';
-import { resolveAssetUrl } from '../../services/hfStorage';
+import { resolveAssetUrl, resolveLocalPath } from '../../services/hfStorage';
 
 interface GlobalSearchModalProps {
   isOpen: boolean;
@@ -46,6 +46,7 @@ interface GlobalSearchModalProps {
   onSelectHit: (hit: SearchHit) => void;
   initialBookFilter?: string;
   initialCategoryFilter?: string;
+  initialQuery?: string;
 }
 
 export function GlobalSearchModal({
@@ -64,6 +65,7 @@ export function GlobalSearchModal({
   onSelectHit,
   initialBookFilter,
   initialCategoryFilter,
+  initialQuery,
 }: GlobalSearchModalProps) {
   const [query, setQuery] = useState(activeQuery);
   const [searchMode, setSearchMode] = useState<SearchMode>('hybrid');
@@ -71,12 +73,16 @@ export function GlobalSearchModal({
   const [selectedBookFilter, setSelectedBookFilter] = useState<string>(initialBookFilter || '');
   const [sortBy, setSortBy] = useState<'page' | 'score'>('score');
   const [expandedBooks, setExpandedBooks] = useState<Record<string, boolean>>({});
+  const [activeHitIndex, setActiveHitIndex] = useState<number>(0);
+
   const inputRef = useRef<HTMLInputElement>(null);
+  const hitRefsMap = useRef<Map<string, HTMLDivElement>>(new Map());
+  const wasOpenRef = useRef(false);
 
   const categoryStats = useMemo(() => {
     const map = new Map<string, number>();
     books.forEach((b) => {
-      const cat = b.category || 'Uncategorized';
+      const cat = b.category?.trim() || 'Uncategorized';
       map.set(cat, (map.get(cat) || 0) + 1);
     });
     return Array.from(map.entries())
@@ -86,45 +92,55 @@ export function GlobalSearchModal({
 
   const categoryFilteredBooks = useMemo(() => {
     return books.filter((b) => {
-      if (selectedCategory !== 'All' && (b.category || 'Uncategorized') !== selectedCategory) {
+      if (selectedCategory !== 'All' && (b.category?.trim() || 'Uncategorized') !== selectedCategory) {
         return false;
       }
       return true;
     });
   }, [books, selectedCategory]);
 
-  // Warm up local ONNX query model when Search modal opens
+  // Reset filters and prefill query cleanly whenever the modal opens
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && !wasOpenRef.current) {
       onWarmupVectors?.();
       if (initialBookFilter) {
         setSelectedBookFilter(initialBookFilter);
         const book = books.find((b) => b.id === initialBookFilter);
-        if (book && book.category) {
-          setSelectedCategory(book.category);
-        }
-      } else if (initialCategoryFilter) {
-        setSelectedCategory(initialCategoryFilter);
+        setSelectedCategory(book?.category?.trim() || initialCategoryFilter || 'All');
+      } else {
+        setSelectedBookFilter('');
+        setSelectedCategory(initialCategoryFilter || 'All');
+      }
+      if (initialQuery !== undefined) {
+        setQuery(initialQuery);
       }
       setTimeout(() => inputRef.current?.focus(), 50);
     }
-  }, [isOpen, initialBookFilter, initialCategoryFilter, books, onWarmupVectors]);
+    wasOpenRef.current = isOpen;
+  }, [isOpen, initialBookFilter, initialCategoryFilter, initialQuery, books, onWarmupVectors]);
 
-  // Debounced hybrid search
+  // Debounced hybrid search (also clears results when backspacing to empty)
   useEffect(() => {
-    const timer = setTimeout(() => {
-      if (query.trim().length > 0) {
-        onSearch(
-          query,
-          selectedBookFilter || undefined,
-          selectedCategory !== 'All' ? selectedCategory : undefined,
-          undefined,
-          searchMode
-        );
+    if (!isOpen) return;
+    const trimmed = query.trim();
+    if (trimmed.length === 0) {
+      if (activeQuery) {
+        onSearch('');
       }
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      onSearch(
+        query,
+        selectedBookFilter || undefined,
+        selectedCategory !== 'All' ? selectedCategory : undefined,
+        undefined,
+        searchMode
+      );
     }, 150);
     return () => clearTimeout(timer);
-  }, [query, selectedBookFilter, selectedCategory, searchMode, onSearch]);
+  }, [isOpen, query, selectedBookFilter, selectedCategory, searchMode, activeQuery, onSearch]);
 
   useEffect(() => {
     if (groupedResults.length > 0) {
@@ -135,38 +151,6 @@ export function GlobalSearchModal({
       setExpandedBooks(exp);
     }
   }, [groupedResults]);
-
-  const toggleBookExpand = (bookId: string) => {
-    setExpandedBooks((prev) => ({
-      ...prev,
-      [bookId]: !prev[bookId],
-    }));
-  };
-
-  const handleCategorySelect = (cat: string) => {
-    setSelectedCategory(cat);
-    if (selectedBookFilter) {
-      const currentBook = books.find((b) => b.id === selectedBookFilter);
-      if (cat !== 'All' && currentBook?.category !== cat) {
-        setSelectedBookFilter('');
-      }
-    }
-  };
-
-  const handleClearFilters = () => {
-    setSelectedCategory('All');
-    setSelectedBookFilter('');
-  };
-
-  const getBookCoverUrl = (bookId: string) => {
-    const book = books.find((b) => b.id === bookId);
-    return book ? resolveAssetUrl(book.coverUrl) : '';
-  };
-
-  const getSelectedBookTitle = () => {
-    const b = books.find((x) => x.id === selectedBookFilter);
-    return b ? b.title : '';
-  };
 
   const sortedGroupedResults = useMemo(() => {
     return groupedResults.map((group) => {
@@ -188,12 +172,83 @@ export function GlobalSearchModal({
     });
   }, [groupedResults, sortBy]);
 
+  const flatHits = useMemo(() => {
+    const out: SearchHit[] = [];
+    for (const group of sortedGroupedResults) {
+      if (expandedBooks[group.bookId] !== false) {
+        out.push(...group.hits);
+      }
+    }
+    return out;
+  }, [sortedGroupedResults, expandedBooks]);
+
+  useEffect(() => {
+    setActiveHitIndex(0);
+  }, [activeQuery, sortedGroupedResults.length]);
+
+  useEffect(() => {
+    const activeHit = flatHits[activeHitIndex];
+    if (!activeHit) return;
+    const el = hitRefsMap.current.get(activeHit.id);
+    el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [activeHitIndex, flatHits]);
+
+  const handleModalKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (flatHits.length === 0) return;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveHitIndex((prev) => (prev + 1) % flatHits.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveHitIndex((prev) => (prev - 1 + flatHits.length) % flatHits.length);
+    } else if (e.key === 'Enter') {
+      const targetTag = (e.target as HTMLElement)?.tagName;
+      if (targetTag === 'BUTTON' || targetTag === 'SELECT') return;
+      const selected = flatHits[activeHitIndex];
+      if (selected) {
+        e.preventDefault();
+        onSelectHit(selected);
+        onClose();
+      }
+    }
+  };
+
+  const toggleBookExpand = (bookId: string) => {
+    setExpandedBooks((prev) => ({
+      ...prev,
+      [bookId]: !prev[bookId],
+    }));
+  };
+
+  const handleCategorySelect = (cat: string) => {
+    setSelectedCategory(cat);
+    if (selectedBookFilter) {
+      const currentBook = books.find((b) => b.id === selectedBookFilter);
+      if (cat !== 'All' && (currentBook?.category?.trim() || 'Uncategorized') !== cat) {
+        setSelectedBookFilter('');
+      }
+    }
+  };
+
+  const handleClearFilters = () => {
+    setSelectedCategory('All');
+    setSelectedBookFilter('');
+  };
+
+  const getBookById = (bookId: string) => books.find((b) => b.id === bookId);
+
+  const getSelectedBookTitle = () => {
+    const b = books.find((x) => x.id === selectedBookFilter);
+    return b ? b.title : '';
+  };
+
   const hasActiveFilters = selectedCategory !== 'All' || selectedBookFilter !== '';
   const vectorizedCount = vectorStatus?.vectorizedBooks || 0;
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} maxWidth="max-w-4xl">
-      <div className="space-y-3">
+    <Modal isOpen={isOpen} onClose={onClose} ariaLabel="Global Hybrid Search" maxWidth="max-w-4xl">
+      <div className="space-y-3" onKeyDown={handleModalKeyDown}>
         {/* Search Header Input */}
         <div className="relative">
           <input
@@ -201,33 +256,46 @@ export function GlobalSearchModal({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="Search concepts or keywords across books"
             placeholder={
               selectedBookFilter
-                ? `Hybrid search inside "${getSelectedBookTitle().substring(0, 35)}..."`
+                ? `Hybrid search inside "${getSelectedBookTitle().substring(0, 35)}${getSelectedBookTitle().length > 35 ? '…' : ''}"`
                 : selectedCategory !== 'All'
                 ? `Ask a concept or keyword across ${selectedCategory} (${categoryFilteredBooks.length} books)...`
                 : `Ask a concept or search keywords across all ${books.length} books...`
             }
-            className="w-full px-4 py-3.5 pl-11 pr-24 rounded-2xl bg-surface-elevated border border-strong focus:border-sky-500 text-main text-base outline-none transition-all shadow-inner placeholder:text-muted/60"
+            className="w-full px-4 py-3.5 pl-11 pr-20 rounded-2xl bg-surface-elevated border border-strong focus:border-sky-500 text-main text-base outline-none transition-all shadow-inner placeholder:text-muted/60"
           />
           <Search className="w-5 h-5 text-sky-400 absolute left-3.5 top-4" />
 
-          <div className="absolute right-3.5 top-3 flex items-center gap-2">
+          <div className="absolute right-3 top-3 flex items-center gap-1">
             {isSearching ? (
-              <Loader2 className="w-5 h-5 text-sky-400 animate-spin" />
+              <Loader2 className="w-5 h-5 text-sky-400 animate-spin mr-1" />
             ) : query ? (
               <button
+                type="button"
                 onClick={() => {
                   setQuery('');
                   onSearch('');
                   inputRef.current?.focus();
                 }}
-                className="p-1 rounded-lg text-muted hover:text-main hover:bg-white/10"
+                aria-label="Clear search query"
+                className="px-2 py-1 rounded-lg text-xs text-muted hover:text-main hover:bg-black/5 dark:hover:bg-white/10"
                 title="Clear query"
               >
-                <X className="w-4 h-4" />
+                Clear
               </button>
             ) : null}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close search"
+              title="Close search (Esc)"
+              className="p-1.5 rounded-lg text-muted hover:text-main hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
 
@@ -241,7 +309,7 @@ export function GlobalSearchModal({
               className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
                 searchMode === 'hybrid'
                   ? 'bg-violet-500 text-white shadow-md shadow-violet-500/25'
-                  : 'text-muted hover:text-main hover:bg-white/5'
+                  : 'text-muted hover:text-main hover:bg-black/5 dark:hover:bg-white/5'
               }`}
               title="Reciprocal Rank Fusion of Dense Semantic Vectors + MiniSearch BM25"
             >
@@ -258,9 +326,9 @@ export function GlobalSearchModal({
               className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
                 searchMode === 'semantic'
                   ? 'bg-emerald-500 text-slate-950 shadow-md shadow-emerald-500/25'
-                  : 'text-muted hover:text-main hover:bg-white/5'
+                  : 'text-muted hover:text-main hover:bg-black/5 dark:hover:bg-white/5'
               }`}
-              title="Pure Dense Vector Search using local BGE-small deep learning embeddings"
+              title="Pure Dense Vector Search using local Snowflake Arctic-Embed deep learning embeddings"
             >
               <Cpu className="w-3.5 h-3.5" />
               <span>Semantic Vector</span>
@@ -272,7 +340,7 @@ export function GlobalSearchModal({
               className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
                 searchMode === 'keyword'
                   ? 'bg-amber-500 text-slate-950 shadow-md shadow-amber-500/25'
-                  : 'text-muted hover:text-main hover:bg-white/5'
+                  : 'text-muted hover:text-main hover:bg-black/5 dark:hover:bg-white/5'
               }`}
               title="Lexical BM25 Keyword Ranking via MiniSearch"
             >
@@ -287,7 +355,7 @@ export function GlobalSearchModal({
               <span className="flex items-center gap-1.5 text-violet-700 dark:text-violet-300 bg-violet-500/15 px-2.5 py-0.5 rounded-full border border-violet-500/30">
                 <Loader2 className="w-3 h-3 animate-spin" />
                 <span>
-                  Loading Local BGE Model{vectorStatus.progress ? ` (${vectorStatus.progress}%)` : '...'}
+                  Loading Arctic Model{vectorStatus.progress ? ` (${vectorStatus.progress}%)` : '...'}
                 </span>
               </span>
             ) : vectorizedCount > 0 ? (
@@ -387,6 +455,7 @@ export function GlobalSearchModal({
               <select
                 value={selectedBookFilter}
                 onChange={(e) => setSelectedBookFilter(e.target.value)}
+                aria-label="Filter search by book"
                 className="bg-surface-elevated text-main px-2.5 py-1 rounded-lg border border-subtle focus:border-sky-500 outline-none text-xs max-w-[240px] truncate"
               >
                 <option value="">
@@ -396,7 +465,7 @@ export function GlobalSearchModal({
                 </option>
                 {categoryFilteredBooks.map((b) => (
                   <option key={b.id} value={b.id}>
-                    {b.title.substring(0, 42)}...
+                    {b.title.length > 42 ? `${b.title.substring(0, 42)}…` : b.title}
                   </option>
                 ))}
               </select>
@@ -450,20 +519,22 @@ export function GlobalSearchModal({
         </div>
 
         {/* Search Results Area */}
-        <div className="max-h-[58vh] overflow-y-auto space-y-3.5 pr-1">
+        <div role="listbox" aria-label="Search results" className="max-h-[58vh] overflow-y-auto space-y-3.5 pr-1">
           {sortedGroupedResults.length > 0 ? (
             sortedGroupedResults.map((group) => {
               const isExpanded = expandedBooks[group.bookId] !== false;
-              const coverUrl = getBookCoverUrl(group.bookId);
+              const bookObj = getBookById(group.bookId);
+              const coverUrl = bookObj ? resolveAssetUrl(bookObj.coverUrl) : '';
 
               return (
                 <div
                   key={group.bookId}
                   className="rounded-2xl border border-subtle overflow-hidden bg-surface-elevated/60 shadow-sm"
                 >
-                  <div
+                  <button
+                    type="button"
                     onClick={() => toggleBookExpand(group.bookId)}
-                    className="p-3 sm:p-4 flex items-center justify-between gap-3 cursor-pointer hover:bg-sky-500/10 transition-colors border-b border-subtle/50"
+                    className="w-full text-left p-3 sm:p-4 flex items-center justify-between gap-3 cursor-pointer hover:bg-sky-500/10 transition-colors border-b border-subtle/50"
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       {coverUrl && (
@@ -471,6 +542,17 @@ export function GlobalSearchModal({
                           src={coverUrl}
                           alt={group.bookTitle}
                           className="w-8 h-11 object-cover rounded-md shadow shrink-0 border border-subtle"
+                          onError={(e) => {
+                            const target = e.target as HTMLImageElement;
+                            const cleanPath = (bookObj?.coverUrl || `data/covers/${group.bookId}.jpg`).replace(/^\//, '');
+                            const localUrl = resolveLocalPath(cleanPath);
+                            const absoluteLocal = new URL(localUrl, window.location.origin).href;
+                            if (target.src !== absoluteLocal) {
+                              target.src = localUrl;
+                            } else {
+                              target.style.display = 'none';
+                            }
+                          }}
                         />
                       )}
                       <div className="min-w-0">
@@ -498,21 +580,29 @@ export function GlobalSearchModal({
                         <ChevronDown className="w-4 h-4 text-muted" />
                       )}
                     </div>
-                  </div>
+                  </button>
 
                   {isExpanded && (
                     <div className="p-3 sm:p-4 space-y-2.5 animate-fade-in bg-surface-elevated/40 dark:bg-black/20">
-                      {group.hits.map((hit) => (
-                        <SearchResultItem
-                          key={hit.id}
-                          hit={hit}
-                          query={query}
-                          onSelectHit={(h) => {
-                            onSelectHit(h);
-                            onClose();
-                          }}
-                        />
-                      ))}
+                      {group.hits.map((hit) => {
+                        const isSelected = flatHits[activeHitIndex]?.id === hit.id;
+                        return (
+                          <SearchResultItem
+                            key={hit.id}
+                            hit={hit}
+                            query={query}
+                            isSelected={isSelected}
+                            itemRef={(el) => {
+                              if (el) hitRefsMap.current.set(hit.id, el);
+                              else hitRefsMap.current.delete(hit.id);
+                            }}
+                            onSelectHit={(h) => {
+                              onSelectHit(h);
+                              onClose();
+                            }}
+                          />
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -557,6 +647,11 @@ export function GlobalSearchModal({
               <p className="text-xs text-dim max-w-md mx-auto">
                 Combines local <strong>Dense Semantic Vectors</strong> (conceptual meaning) +{' '}
                 <strong>MiniSearch BM25</strong> (exact keywords) with sub-pixel PDF bounding-box highlights.
+              </p>
+              <p className="text-[11px] text-dim pt-1">
+                Tip: Use <kbd className="px-1.5 py-0.5 rounded bg-surface-elevated border border-subtle font-mono">↑</kbd>{' '}
+                <kbd className="px-1.5 py-0.5 rounded bg-surface-elevated border border-subtle font-mono">↓</kbd> and{' '}
+                <kbd className="px-1.5 py-0.5 rounded bg-surface-elevated border border-subtle font-mono">Enter</kbd> to jump straight to a result.
               </p>
             </div>
           )}

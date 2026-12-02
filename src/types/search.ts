@@ -1,11 +1,8 @@
-export type BBox = [number, number, number, number]; // [x0, y0, x1, y1] normalized (0.0 to 1.0)
+import type { BBox, WordBBox } from './layout';
+
+export type { BBox, WordBBox };
 
 export type SearchMode = 'hybrid' | 'semantic' | 'keyword';
-
-export interface WordBBox {
-  w: string;
-  b: BBox;
-}
 
 export interface SearchRecord {
   id: string;

@@ -5,191 +5,37 @@ import {
   CheckCircle2,
   Loader2,
   X,
-  Plus,
-  AlertCircle,
   AlertTriangle,
   Zap,
-  Tag,
   KeyRound,
   Cpu,
   RefreshCw,
   Terminal,
-  SkipForward,
   FolderPlus,
   Folder,
 } from 'lucide-react';
 import { Modal } from '../common/Modal';
 import { Book } from '../../types/book';
 import { getHFConfig } from '../../services/hfStorage';
-
-interface StudioHealth {
-  ok: boolean;
-  mode: 'local';
-  ocrEngine: string;
-  embedModel: string;
-  device: string;
-  hfRepo: string;
-  hasHfToken: boolean;
-  hasGeminiKey: boolean;
-  totalBooks: number;
-  indexedBooks: number;
-  markerBooks: number;
-  totalPassages: number;
-  taxonomy: Record<string, string[]>;
-}
-
-interface StagedBookDraft {
-  localKey: string;
-  file: File;
-  stagedId?: string;
-  isAnalyzing: boolean;
-  title: string;
-  author: string;
-  totalPages: number;
-  category: string;
-  tags: string[];
-  suggestionSource?: string;
-  isDuplicate?: boolean;
-  duplicateType?: string;
-  duplicateBook?: {
-    id: string;
-    title: string;
-    author: string;
-    totalPages: number;
-    category: string;
-  };
-  duplicateAction?: 'replace' | 'skip' | 'version';
-  ingestStatus: 'draft' | 'running' | 'done' | 'error';
-  ingestStep?: string;
-  ingestPercent?: number;
-  error?: string;
-}
+import {
+  LOCAL_STUDIO_API,
+  GEMINI_KEY_STORAGE,
+  getCustomCategories,
+  saveCustomCategory,
+} from '../../services/studioApi';
+import {
+  StudioHealth,
+  StagedBookDraft,
+  buildFallbackTaxonomy,
+  checkInstantClientDuplicate,
+} from './studioUtils';
+import { StudioDraftCard } from './StudioDraftCard';
 
 interface IngestStudioModalProps {
   isOpen: boolean;
   onClose: () => void;
   onBooksUpdated: () => void;
   books?: Book[];
-}
-
-const STUDIO_PORT = 8088;
-const LOCAL_STUDIO_API =
-  typeof window !== 'undefined' &&
-  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-    ? '/api/studio'
-    : `http://127.0.0.1:${STUDIO_PORT}/api/studio`;
-const GEMINI_KEY_STORAGE = 'clover_studio_gemini_key';
-
-function buildFallbackTaxonomy(books: Book[]): Record<string, string[]> {
-  const map: Record<string, Set<string>> = {
-    Trading: new Set(['Technical Analysis', 'Price Action', 'Risk Management']),
-    Programming: new Set(['Algorithms', 'Architecture']),
-    Mathematics: new Set(['Probability', 'Linear Algebra']),
-  };
-  for (const b of books) {
-    const cat = b.category || 'Uncategorized';
-    if (!map[cat]) map[cat] = new Set();
-    for (const t of b.tags || []) map[cat].add(t);
-  }
-  const out: Record<string, string[]> = {};
-  for (const [k, s] of Object.entries(map)) out[k] = Array.from(s);
-  return out;
-}
-
-function checkInstantClientDuplicate(
-  file: File,
-  existingBooks: Book[],
-  queuedDrafts: StagedBookDraft[]
-): {
-  isDuplicate: boolean;
-  duplicateType?: string;
-  duplicateBook?: {
-    id: string;
-    title: string;
-    author: string;
-    totalPages: number;
-    category: string;
-  };
-} {
-  const cleanName = file.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim();
-  const normFile = cleanName.toLowerCase().replace(/[^a-z0-9]/g, '');
-  const fileSize = file.size;
-
-  // 1. Check against catalog books
-  for (const b of existingBooks) {
-    const bTitleNorm = (b.title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const bIdNorm = (b.id || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const bSize = b.fileSize || 0;
-
-    // A. Exact or near-exact file size match (within 512 bytes for PDF linearization delta)
-    if (fileSize > 25000 && bSize > 25000 && Math.abs(fileSize - bSize) <= 512) {
-      return {
-        isDuplicate: true,
-        duplicateType: 'exact_file_size',
-        duplicateBook: {
-          id: b.id,
-          title: b.title,
-          author: b.author,
-          totalPages: b.totalPages,
-          category: b.category || '',
-        },
-      };
-    }
-
-    // B. Exact normalized title or slug match
-    if (normFile && (normFile === bTitleNorm || normFile === bIdNorm)) {
-      return {
-        isDuplicate: true,
-        duplicateType: 'exact_title',
-        duplicateBook: {
-          id: b.id,
-          title: b.title,
-          author: b.author,
-          totalPages: b.totalPages,
-          category: b.category || '',
-        },
-      };
-    }
-
-    // C. Stem containment for titles of length >= 12
-    if (normFile.length >= 12 && (bTitleNorm.includes(normFile) || normFile.includes(bTitleNorm))) {
-      return {
-        isDuplicate: true,
-        duplicateType: 'similar_title',
-        duplicateBook: {
-          id: b.id,
-          title: b.title,
-          author: b.author,
-          totalPages: b.totalPages,
-          category: b.category || '',
-        },
-      };
-    }
-  }
-
-  // 2. Check against other drafts already in the queue
-  for (const d of queuedDrafts) {
-    if (d.file) {
-      const dNorm = d.file.name.replace(/\.pdf$/i, '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const sameName = d.file.name.toLowerCase() === file.name.toLowerCase();
-      const sameSize = fileSize > 25000 && d.file.size === fileSize;
-      if (sameName || sameSize || (normFile && normFile === dNorm)) {
-        return {
-          isDuplicate: true,
-          duplicateType: 'queued_batch_duplicate',
-          duplicateBook: {
-            id: d.localKey,
-            title: d.title,
-            author: d.author,
-            totalPages: d.totalPages,
-            category: d.category || '',
-          },
-        };
-      }
-    }
-  }
-
-  return { isDuplicate: false };
 }
 
 export function IngestStudioModal({
@@ -218,6 +64,7 @@ export function IngestStudioModal({
 
   const isBatchIngestingRef = useRef(false);
   const cancelBatchRef = useRef(false);
+  const pollAbortRef = useRef<AbortController | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
   const [uploadToHf, setUploadToHf] = useState(true);
@@ -229,21 +76,17 @@ export function IngestStudioModal({
   const [reocrDoneMsg, setReocrDoneMsg] = useState('');
   const [reocrError, setReocrError] = useState('');
 
-  const [geminiKey, setGeminiKey] = useState<string>(
-    () => localStorage.getItem(GEMINI_KEY_STORAGE) || ''
-  );
+  const [geminiKey, setGeminiKey] = useState<string>(() => {
+    try {
+      return localStorage.getItem(GEMINI_KEY_STORAGE) || '';
+    } catch {
+      return '';
+    }
+  });
   const [showTokensConfig, setShowTokensConfig] = useState(false);
   const [newTagInputs, setNewTagInputs] = useState<Record<string, string>>({});
 
-  const CUSTOM_CATS_STORAGE = 'clover_studio_custom_categories';
-  const [customCategories, setCustomCategories] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem(CUSTOM_CATS_STORAGE);
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [customCategories, setCustomCategories] = useState<string[]>(() => getCustomCategories());
 
   const [creatingCategoryFor, setCreatingCategoryFor] = useState<string | null>(null);
   const [newCategoryDraftInputs, setNewCategoryDraftInputs] = useState<Record<string, string>>({});
@@ -257,19 +100,17 @@ export function IngestStudioModal({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    return () => {
+      pollAbortRef.current?.abort();
+    };
+  }, []);
+
   const addCustomCategory = useCallback((name: string): string => {
     const trimmed = name.trim();
     if (!trimmed) return '';
-    setCustomCategories((prev) => {
-      if (prev.some((c) => c.toLowerCase() === trimmed.toLowerCase())) {
-        return prev;
-      }
-      const next = [...prev, trimmed];
-      try {
-        localStorage.setItem(CUSTOM_CATS_STORAGE, JSON.stringify(next));
-      } catch {}
-      return next;
-    });
+    const next = saveCustomCategory(trimmed);
+    setCustomCategories(next);
     return trimmed;
   }, []);
 
@@ -284,12 +125,18 @@ export function IngestStudioModal({
         const data: StudioHealth = await res.json();
         setServerHealth(data);
       } else {
-        if (!isBatchIngestingRef.current && !draftsRef.current.some((d) => d.ingestStatus === 'running')) {
+        if (
+          !isBatchIngestingRef.current &&
+          !draftsRef.current.some((d) => d.ingestStatus === 'running')
+        ) {
           setServerHealth(null);
         }
       }
     } catch {
-      if (!isBatchIngestingRef.current && !draftsRef.current.some((d) => d.ingestStatus === 'running')) {
+      if (
+        !isBatchIngestingRef.current &&
+        !draftsRef.current.some((d) => d.ingestStatus === 'running')
+      ) {
         setServerHealth(null);
       }
     } finally {
@@ -305,7 +152,11 @@ export function IngestStudioModal({
 
   const handleSaveGeminiKey = (val: string) => {
     setGeminiKey(val);
-    localStorage.setItem(GEMINI_KEY_STORAGE, val.trim());
+    try {
+      localStorage.setItem(GEMINI_KEY_STORAGE, val.trim());
+    } catch {
+      // Ignore storage errors
+    }
   };
 
   const taxonomy = serverHealth?.taxonomy || buildFallbackTaxonomy(books);
@@ -338,6 +189,12 @@ export function IngestStudioModal({
     }
     return map;
   }, [drafts]);
+
+  const updateDraft = useCallback((localKey: string, patch: Partial<StagedBookDraft>) => {
+    setDrafts((prev) =>
+      prev.map((d) => (d.localKey === localKey ? { ...d, ...patch } : d))
+    );
+  }, []);
 
   const commitNewCategoryForDraft = (localKey: string) => {
     const raw = (newCategoryDraftInputs[localKey] || '').trim();
@@ -384,15 +241,25 @@ export function IngestStudioModal({
     jobId: string,
     onTick: (step: string, percent: number) => void
   ): Promise<any> => {
-    while (true) {
+    pollAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    pollAbortRef.current = ctrl;
+
+    while (!ctrl.signal.aborted) {
       await new Promise((r) => setTimeout(r, 950));
-      const res = await fetch(`${LOCAL_STUDIO_API}/job/${jobId}`);
+      if (ctrl.signal.aborted) {
+        throw new Error('Polling cancelled');
+      }
+      const res = await fetch(`${LOCAL_STUDIO_API}/job/${jobId}`, {
+        signal: ctrl.signal,
+      });
       if (!res.ok) throw new Error('Lost connection to local Studio server');
       const job = await res.json();
       onTick(job.step || 'Processing...', job.percent ?? 50);
       if (job.status === 'completed') return job.result;
       if (job.status === 'error') throw new Error(job.error || 'Pipeline job failed');
     }
+    throw new Error('Polling cancelled');
   };
 
   const stageAndSuggestFiles = async (files: FileList | File[]) => {
@@ -400,7 +267,6 @@ export function IngestStudioModal({
     const pdfs = Array.from(files).filter((f) => f.name.toLowerCase().endsWith('.pdf'));
     if (pdfs.length === 0) return;
 
-    // Instant 0ms client-side pre-check for duplicates on drop
     const currentDrafts = draftsRef.current;
     const initialDrafts: StagedBookDraft[] = [];
 
@@ -425,7 +291,6 @@ export function IngestStudioModal({
 
     setDrafts((prev) => [...initialDrafts, ...prev]);
 
-    // Analyze drafts with concurrency = 3 pool
     const queue = [...initialDrafts];
     const CONCURRENCY = 3;
 
@@ -473,7 +338,7 @@ export function IngestStudioModal({
                 isDuplicate: isDup,
                 duplicateType: dupTp,
                 duplicateBook: dupBk,
-                duplicateAction: isDup ? (d.duplicateAction || 'skip') : 'replace',
+                duplicateAction: isDup ? d.duplicateAction || 'skip' : 'replace',
               };
             })
           );
@@ -516,7 +381,6 @@ export function IngestStudioModal({
   const runIngestForDraft = async (draft: StagedBookDraft, isBatchItem = false) => {
     if (!isLocalConnected || !draft.stagedId || draft.ingestStatus === 'running') return;
 
-    // Contingency: Skip duplicate without running compute
     if (draft.duplicateAction === 'skip') {
       setDrafts((prev) =>
         prev.map((d) =>
@@ -583,9 +447,7 @@ export function IngestStudioModal({
           )
         );
         if (isBatchIngestingRef.current) {
-          setBatchProgress((prev) =>
-            prev ? { ...prev, step, percent } : null
-          );
+          setBatchProgress((prev) => (prev ? { ...prev, step, percent } : null));
         }
       });
 
@@ -607,6 +469,7 @@ export function IngestStudioModal({
         onBooksUpdated();
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError' || err?.message === 'Polling cancelled') return;
       setDrafts((prev) =>
         prev.map((d) =>
           d.localKey === draft.localKey
@@ -642,7 +505,6 @@ export function IngestStudioModal({
         let draft = draftsRef.current.find((d) => d.localKey === key);
         if (!draft || draft.ingestStatus === 'done') continue;
 
-        // If draft is analyzing, wait for it to finish (up to 45s)
         if (draft.isAnalyzing) {
           setBatchProgress({
             current: i + 1,
@@ -705,6 +567,7 @@ export function IngestStudioModal({
 
   const handleAbortBatch = () => {
     cancelBatchRef.current = true;
+    pollAbortRef.current?.abort();
     setIsBatchIngesting(false);
     isBatchIngestingRef.current = false;
     setBatchProgress(null);
@@ -715,7 +578,11 @@ export function IngestStudioModal({
     setReocrRunning(true);
     setReocrError('');
     setReocrDoneMsg('');
-    setReocrStep('Starting Local Fast Hybrid OCR & Snowflake Arctic Re-Embedding...');
+    setReocrStep(
+      ocrEngine === 'marker'
+        ? 'Starting Local Marker OCR & Snowflake Arctic Re-Embedding...'
+        : 'Starting Local Fast Hybrid OCR & Snowflake Arctic Re-Embedding...'
+    );
     setReocrPercent(3);
 
     try {
@@ -731,21 +598,17 @@ export function IngestStudioModal({
         setReocrPercent(pct);
       });
       setReocrDoneMsg(
-        `Hybrid Re-OCR & Arctic Re-Embedding finished (${result?.upgradedBooks ?? 0} books upgraded & synced to HF)!`
+        `Re-OCR & Arctic Re-Embedding finished (${result?.upgradedBooks ?? 0} books upgraded & synced to HF)!`
       );
       void checkHealth();
       onBooksUpdated();
     } catch (err: any) {
-      setReocrError(err?.message || 'Re-OCR failed');
+      if (err?.name !== 'AbortError' && err?.message !== 'Polling cancelled') {
+        setReocrError(err?.message || 'Re-OCR failed');
+      }
     } finally {
       setReocrRunning(false);
     }
-  };
-
-  const updateDraft = (localKey: string, patch: Partial<StagedBookDraft>) => {
-    setDrafts((prev) =>
-      prev.map((d) => (d.localKey === localKey ? { ...d, ...patch } : d))
-    );
   };
 
   const toggleDraftTag = (localKey: string, tag: string) => {
@@ -763,12 +626,11 @@ export function IngestStudioModal({
 
   const nonDoneDrafts = drafts.filter((d) => d.ingestStatus !== 'done');
   const analyzingDrafts = drafts.filter((d) => d.isAnalyzing);
-  const readyDraftCount = drafts.filter(
-    (d) => !d.isAnalyzing && d.ingestStatus === 'draft'
-  ).length;
+  const isAnyRunning = drafts.some((d) => d.ingestStatus === 'running');
+  const engineLabel = ocrEngine === 'marker' ? 'Marker OCR' : 'Fast Hybrid OCR';
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} maxWidth="max-w-4xl">
+    <Modal isOpen={isOpen} onClose={onClose} ariaLabel="Local PC Book Studio" maxWidth="max-w-4xl">
       <div className="space-y-4">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-subtle pb-3">
@@ -781,14 +643,18 @@ export function IngestStudioModal({
                 Local PC 1-Click Book Studio — Fast Hybrid OCR, Linearize & Arctic Vectorize
               </h2>
               <p className="text-xs text-muted">
-                Local PC: PyMuPDF + 220 DPI WinOCR + QPDF + Arctic 256-d → Syncs to `{hfCfg.hfRepo}` for Online Any-Device Reading & Search
+                Local PC: PyMuPDF + 220 DPI WinOCR + QPDF + Arctic 256-d → Syncs to{' '}
+                <code className="font-mono text-sky-600 dark:text-sky-400">{hfCfg.hfRepo}</code> for
+                Online Any-Device Reading & Search
               </p>
             </div>
           </div>
 
           <button
+            type="button"
             onClick={onClose}
-            className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-muted hover:text-main"
+            aria-label="Close studio modal"
+            className="p-1.5 rounded-xl bg-surface hover:bg-surface-elevated border border-subtle text-muted hover:text-main transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
@@ -800,7 +666,7 @@ export function IngestStudioModal({
             {isCheckingServer ? (
               <span className="flex items-center gap-1.5 text-muted font-mono text-[11px]">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
-                Checking local PC Studio server (`127.0.0.1:8088`)...
+                Checking local PC Studio server (<code className="font-mono">127.0.0.1:8088</code>)...
               </span>
             ) : isLocalConnected && serverHealth ? (
               <>
@@ -832,7 +698,9 @@ export function IngestStudioModal({
                     onChange={(e) => setUploadToHf(e.target.checked)}
                     className="rounded accent-sky-500"
                   />
-                  <span className="text-muted">Upload to HF (`{serverHealth.hfRepo}`)</span>
+                  <span className="text-muted">
+                    Upload to HF (<code className="font-mono">{serverHealth.hfRepo}</code>)
+                  </span>
                 </label>
               </>
             ) : (
@@ -877,7 +745,7 @@ export function IngestStudioModal({
 
         {/* Pre-create custom category banner */}
         {showPreCreateCat && (
-          <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2.5 animate-fadeIn">
+          <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2.5 animate-fade-in">
             <div className="flex flex-wrap items-center gap-2">
               <FolderPlus className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
               <span className="text-xs font-semibold text-main">New Category:</span>
@@ -922,17 +790,31 @@ export function IngestStudioModal({
         {/* Instructions when opened on an online phone/tablet or without `npm run studio` */}
         {!isCheckingServer && !isLocalConnected && (
           <div className="p-4 rounded-2xl bg-surface-elevated border border-subtle space-y-2.5 text-xs">
-            <p className="text-main font-semibold">
-              How Local PC 1-Click Ingestion Works:
-            </p>
+            <p className="text-main font-semibold">How Local PC 1-Click Ingestion Works:</p>
             <p className="text-muted leading-relaxed">
-              Per your architecture, **reading** (HTTP 206 linearized streaming) and **4-stage semantic hybrid search** (`Arctic` + `BM25` + `MS-MARCO` Cross-Encoder) work **100% online from any phone, tablet, or laptop**, while **Fast Hybrid OCR (`PyMuPDF` + `220 DPI WinOCR`), PDF linearization, and vector indexing** run strictly on your **local PC** and push static artifacts to `{hfCfg.hfRepo}`.
+              Per your architecture, <strong>reading</strong> (HTTP 206 linearized streaming) and{' '}
+              <strong>4-stage semantic hybrid search</strong> (
+              <code className="font-mono text-main">Arctic</code> +{' '}
+              <code className="font-mono text-main">BM25</code> +{' '}
+              <code className="font-mono text-main">MS-MARCO</code> Cross-Encoder) work{' '}
+              <strong>100% online from any phone, tablet, or laptop</strong>, while{' '}
+              <strong>
+                Fast Hybrid OCR (<code className="font-mono">PyMuPDF</code> +{' '}
+                <code className="font-mono">220 DPI WinOCR</code>), PDF linearization, and vector
+                indexing
+              </strong>{' '}
+              run strictly on your <strong>local PC</strong> and push static artifacts to{' '}
+              <code className="font-mono text-sky-600 dark:text-sky-400">{hfCfg.hfRepo}</code>.
             </p>
             <div className="p-3 rounded-xl bg-slate-900 border border-subtle font-mono text-[11px] text-sky-300 space-y-1">
               <div># On your local PC, launch the 1-Click Visual Studio:</div>
               <div className="text-emerald-300">npm run studio</div>
-              <div className="pt-1 text-slate-400"># Or ingest a PDF / folder / re-OCR HF library in 1 CLI command:</div>
-              <div className="text-emerald-300">npm run ingest -- --pdf "C:\Books\NewBook.pdf"</div>
+              <div className="pt-1 text-slate-400">
+                # Or ingest a PDF / folder / re-OCR HF library in 1 CLI command:
+              </div>
+              <div className="text-emerald-300">
+                npm run ingest -- --pdf &quot;C:\Books\NewBook.pdf&quot;
+              </div>
               <div className="text-emerald-300">npm run reocr</div>
             </div>
           </div>
@@ -941,9 +823,7 @@ export function IngestStudioModal({
         {isLocalConnected && showTokensConfig && (
           <div className="p-3.5 rounded-xl bg-surface-elevated border border-sky-500/30 space-y-2 text-xs">
             <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-              <span className="text-muted sm:w-48 shrink-0">
-                Optional Gemini API Key:
-              </span>
+              <span className="text-muted sm:w-48 shrink-0">Optional Gemini API Key:</span>
               <input
                 type="password"
                 value={geminiKey}
@@ -956,55 +836,55 @@ export function IngestStudioModal({
         )}
 
         {/* 1-Click Re-OCR & Re-Embed Existing HF Dataset Banner */}
-        {isLocalConnected &&
-          serverHealth &&
-          serverHealth.markerBooks < serverHealth.totalBooks && (
-            <div className="p-3.5 rounded-xl bg-indigo-500/10 border border-indigo-500/30 space-y-2 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <span className="font-semibold text-indigo-800 dark:text-indigo-200">
-                    Upgrade Existing HF Library to Marker OCR (No Image Cropping):
-                  </span>{' '}
-                  <span className="text-muted">
-                    {serverHealth.totalBooks - serverHealth.markerBooks} of{' '}
-                    {serverHealth.totalBooks} books have not yet been extracted with Marker.
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  disabled={reocrRunning}
-                  onClick={handleReocrExistingLibrary}
-                  className="px-3.5 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 transition-all"
-                >
-                  {reocrRunning ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  )}
-                  <span>Re-OCR & Re-Embed HF Books with Marker</span>
-                </button>
+        {isLocalConnected && serverHealth && serverHealth.markerBooks < serverHealth.totalBooks && (
+          <div className="p-3.5 rounded-xl bg-sky-500/10 border border-sky-500/30 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="font-semibold text-sky-800 dark:text-sky-200">
+                  Upgrade Existing HF Library with {engineLabel}:
+                </span>{' '}
+                <span className="text-muted">
+                  {serverHealth.totalBooks - serverHealth.markerBooks} of {serverHealth.totalBooks}{' '}
+                  books have not yet been indexed with OCR + Arctic vectors.
+                </span>
               </div>
-
-              {reocrRunning && (
-                <div className="space-y-1 pt-1">
-                  <div className="flex justify-between font-mono text-[11px] text-indigo-700 dark:text-indigo-300">
-                    <span>{reocrStep}</span>
-                    <span>{reocrPercent}%</span>
-                  </div>
-                  <div className="w-full h-1.5 rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
-                    <div
-                      className="h-full bg-indigo-500 transition-all duration-300"
-                      style={{ width: `${reocrPercent || 4}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-              {reocrDoneMsg && (
-                <div className="text-emerald-700 dark:text-emerald-300 font-semibold">{reocrDoneMsg}</div>
-              )}
-              {reocrError && <div className="text-rose-600 dark:text-rose-400">{reocrError}</div>}
+              <button
+                type="button"
+                disabled={reocrRunning}
+                onClick={handleReocrExistingLibrary}
+                className="px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 transition-all"
+              >
+                {reocrRunning ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                <span>Re-OCR & Re-Embed HF Books ({engineLabel})</span>
+              </button>
             </div>
-          )}
+
+            {reocrRunning && (
+              <div className="space-y-1 pt-1">
+                <div className="flex justify-between font-mono text-[11px] text-sky-700 dark:text-sky-300">
+                  <span>{reocrStep}</span>
+                  <span>{reocrPercent}%</span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-sky-500 transition-all duration-300"
+                    style={{ width: `${reocrPercent || 4}%` }}
+                  />
+                </div>
+              </div>
+            )}
+            {reocrDoneMsg && (
+              <div className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                {reocrDoneMsg}
+              </div>
+            )}
+            {reocrError && <div className="text-rose-600 dark:text-rose-400">{reocrError}</div>}
+          </div>
+        )}
 
         {/* Drag & Drop PDF Zone (Active when Local Studio Server is running) */}
         {isLocalConnected && (
@@ -1050,7 +930,9 @@ export function IngestStudioModal({
               Drop one or multiple PDF books here, or click to browse on your PC
             </p>
             <p className="text-xs text-dim mt-1">
-              Auto-suggests Title, Author, Category & Tags in &lt;1s • Runs Fast Hybrid OCR (`PyMuPDF` + `WinOCR`), QPDF linearization & Arctic 256-d indexing locally
+              Auto-suggests Title, Author, Category & Tags in &lt;1s • Runs Fast Hybrid OCR (
+              <code className="font-mono">PyMuPDF</code> + <code className="font-mono">WinOCR</code>
+              ), QPDF linearization & Arctic 256-d indexing locally
             </p>
           </div>
         )}
@@ -1070,13 +952,14 @@ export function IngestStudioModal({
               )}
             </div>
             <button
-              disabled={isBatchIngesting || drafts.some((d) => d.ingestStatus === 'running')}
+              type="button"
+              disabled={isBatchIngesting || isAnyRunning}
               onClick={handleIngestAll}
               className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center gap-1.5 shadow-lg shadow-sky-500/25 transition-all"
             >
               <Zap className="w-4 h-4" />
               <span>
-                1-Click Fast Hybrid OCR, Linearize & Sync All ({nonDoneDrafts.length})
+                1-Click {engineLabel}, Linearize & Sync All ({nonDoneDrafts.length})
               </span>
             </button>
           </div>
@@ -1084,12 +967,13 @@ export function IngestStudioModal({
 
         {/* Batch Queue Active Progress Banner */}
         {isBatchIngesting && batchProgress && (
-          <div className="p-3.5 rounded-2xl bg-sky-500/15 border border-sky-500/40 space-y-2 animate-fadeIn">
+          <div className="p-3.5 rounded-2xl bg-sky-500/15 border border-sky-500/40 space-y-2 animate-fade-in">
             <div className="flex items-center justify-between text-xs">
               <span className="font-bold text-sky-800 dark:text-sky-200 flex items-center gap-2">
                 <Loader2 className="w-4 h-4 animate-spin text-sky-500 shrink-0" />
                 <span>
-                  Processing Book {batchProgress.current} of {batchProgress.total}: &ldquo;{batchProgress.currentTitle}&rdquo;
+                  Processing Book {batchProgress.current} of {batchProgress.total}: &ldquo;
+                  {batchProgress.currentTitle}&rdquo;
                 </span>
               </span>
               <button
@@ -1120,11 +1004,12 @@ export function IngestStudioModal({
               <div className="flex items-center gap-1.5 text-main font-semibold">
                 <Folder className="w-4 h-4 text-sky-500 shrink-0" />
                 <span>
-                  Assign Category to All {nonDoneDrafts.length} Book{nonDoneDrafts.length > 1 ? 's' : ''}:
+                  Assign Category to All {nonDoneDrafts.length} Book
+                  {nonDoneDrafts.length > 1 ? 's' : ''}:
                 </span>
               </div>
               {isBatchCreatingCategory ? (
-                <div className="flex items-center gap-1.5 animate-fadeIn">
+                <div className="flex items-center gap-1.5 animate-fade-in">
                   <FolderPlus className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                   <input
                     type="text"
@@ -1176,7 +1061,10 @@ export function IngestStudioModal({
                         {c}
                       </option>
                     ))}
-                    <option value="__BATCH_NEW__" className="text-emerald-600 dark:text-emerald-400 font-bold">
+                    <option
+                      value="__BATCH_NEW__"
+                      className="text-emerald-600 dark:text-emerald-400 font-bold"
+                    >
                       + Create New Category...
                     </option>
                   </select>
@@ -1213,7 +1101,8 @@ export function IngestStudioModal({
             <div className="flex items-center gap-2 text-amber-600 dark:text-amber-400 font-semibold">
               <AlertTriangle className="w-4 h-4 shrink-0 text-amber-500" />
               <span>
-                {drafts.filter((d) => d.isDuplicate && d.ingestStatus === 'draft').length} duplicate book(s) detected in queue
+                {drafts.filter((d) => d.isDuplicate && d.ingestStatus === 'draft').length} duplicate
+                book(s) detected in queue
               </span>
             </div>
             <div className="flex items-center gap-1.5">
@@ -1242,343 +1131,33 @@ export function IngestStudioModal({
               const serverPool = taxonomy[draft.category] || [];
               const draftPool = Array.from(draftCategoryTags[draft.category] || []);
               const suggestedPool = Array.from(new Set([...serverPool, ...draftPool]));
-              const customInput = newTagInputs[draft.localKey] || '';
-
               return (
-                <div
+                <StudioDraftCard
                   key={draft.localKey}
-                  className="p-4 rounded-2xl bg-surface-elevated/70 border border-subtle space-y-3"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="flex-1 min-w-[220px] grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <div className="sm:col-span-2">
-                        <label className="text-[10px] font-semibold uppercase text-dim">
-                          Title
-                        </label>
-                        <input
-                          type="text"
-                          value={draft.title}
-                          disabled={draft.ingestStatus !== 'draft'}
-                          onChange={(e) =>
-                            updateDraft(draft.localKey, { title: e.target.value })
-                          }
-                          className="w-full mt-0.5 px-2.5 py-1.5 rounded-lg bg-surface dark:bg-black/25 border border-subtle text-xs font-semibold text-main outline-none focus:border-sky-500"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-semibold uppercase text-dim">
-                          Author
-                        </label>
-                        <input
-                          type="text"
-                          value={draft.author}
-                          disabled={draft.ingestStatus !== 'draft'}
-                          onChange={(e) =>
-                            updateDraft(draft.localKey, { author: e.target.value })
-                          }
-                          className="w-full mt-0.5 px-2.5 py-1.5 rounded-lg bg-surface dark:bg-black/25 border border-subtle text-xs text-main outline-none focus:border-sky-500"
-                        />
-                      </div>
-                    </div>
-
-                    <button
-                      disabled={isBatchIngesting || draft.ingestStatus === 'running'}
-                      onClick={() =>
-                        setDrafts((prev) =>
-                          prev.filter((x) => x.localKey !== draft.localKey)
-                        )
-                      }
-                      className="p-1 text-dim hover:text-rose-400 disabled:opacity-30 disabled:cursor-not-allowed"
-                      title="Remove from queue"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-
-                  {/* Duplicate Contingency Alert & Action Selector */}
-                  {draft.isDuplicate && draft.duplicateBook && draft.ingestStatus === 'draft' && (
-                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2 animate-fade-in">
-                      <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-amber-600 dark:text-amber-400 font-semibold">
-                        <div className="flex items-center gap-1.5">
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-500" />
-                          <span>Already in library: "{draft.duplicateBook.title}" ({draft.duplicateBook.totalPages} pp.)</span>
-                        </div>
-                        <span className="font-mono text-[10px] text-amber-500/80">id: {draft.duplicateBook.id}</span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        <span className="text-[11px] text-muted font-medium mr-1">Action:</span>
-                        <button
-                          type="button"
-                          onClick={() => setDraftDuplicateAction(draft.localKey, 'skip')}
-                          className={`px-2.5 py-0.5 rounded-lg text-xs font-semibold transition-all ${
-                            (draft.duplicateAction || 'skip') === 'skip'
-                              ? 'bg-amber-500 text-slate-950 font-bold shadow-sm'
-                              : 'bg-surface text-muted hover:text-main border border-subtle'
-                          }`}
-                        >
-                          Skip (Keep Existing)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDraftDuplicateAction(draft.localKey, 'replace')}
-                          className={`px-2.5 py-0.5 rounded-lg text-xs font-semibold transition-all ${
-                            draft.duplicateAction === 'replace'
-                              ? 'bg-sky-500 text-slate-950 font-bold shadow-sm'
-                              : 'bg-surface text-muted hover:text-main border border-subtle'
-                          }`}
-                        >
-                          Re-OCR & Overwrite
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDraftDuplicateAction(draft.localKey, 'version')}
-                          className={`px-2.5 py-0.5 rounded-lg text-xs font-semibold transition-all ${
-                            draft.duplicateAction === 'version'
-                              ? 'bg-purple-600 text-white font-bold shadow-sm'
-                              : 'bg-surface text-muted hover:text-main border border-subtle'
-                          }`}
-                        >
-                          Keep Both (New Edition)
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {draft.isAnalyzing ? (
-                    <div className="flex items-center gap-2 text-xs text-sky-400 font-mono">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Inspecting PDF & predicting tags...</span>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[11px] font-semibold text-muted">Category:</span>
-                        {creatingCategoryFor === draft.localKey ? (
-                          <div className="flex items-center gap-1.5 animate-fadeIn">
-                            <FolderPlus className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                            <input
-                              type="text"
-                              autoFocus
-                              value={newCategoryDraftInputs[draft.localKey] || ''}
-                              onChange={(e) =>
-                                setNewCategoryDraftInputs((p) => ({
-                                  ...p,
-                                  [draft.localKey]: e.target.value,
-                                }))
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  commitNewCategoryForDraft(draft.localKey);
-                                } else if (e.key === 'Escape') {
-                                  setCreatingCategoryFor(null);
-                                }
-                              }}
-                              placeholder="New category name..."
-                              className="px-2.5 py-1 rounded-lg bg-surface dark:bg-black/40 border border-emerald-500/60 text-xs font-semibold text-emerald-700 dark:text-emerald-200 outline-none w-44 focus:border-emerald-400"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => commitNewCategoryForDraft(draft.localKey)}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition-colors"
-                            >
-                              Save
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setCreatingCategoryFor(null)}
-                              className="p-1 rounded-lg bg-surface hover:bg-surface-elevated text-muted border border-subtle"
-                              title="Cancel"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-1.5">
-                            <select
-                              value={draft.category}
-                              disabled={draft.ingestStatus !== 'draft'}
-                              onChange={(e) => {
-                                if (e.target.value === '__NEW_CATEGORY__') {
-                                  setCreatingCategoryFor(draft.localKey);
-                                } else {
-                                  updateDraft(draft.localKey, { category: e.target.value });
-                                }
-                              }}
-                              className="px-2.5 py-1 rounded-lg bg-surface dark:bg-black/30 border border-subtle text-xs font-semibold text-sky-700 dark:text-sky-300 outline-none"
-                            >
-                              {allCategories.map((cat) => (
-                                <option key={cat} value={cat}>
-                                  {cat}
-                                </option>
-                              ))}
-                              <option value="__NEW_CATEGORY__" className="text-emerald-600 dark:text-emerald-400 font-bold">
-                                + Create New Category...
-                              </option>
-                            </select>
-
-                            {draft.ingestStatus === 'draft' && (
-                              <button
-                                type="button"
-                                onClick={() => setCreatingCategoryFor(draft.localKey)}
-                                className="px-2 py-1 rounded-lg bg-surface hover:bg-surface-elevated text-dim hover:text-emerald-600 dark:hover:text-emerald-300 border border-subtle text-[11px] font-semibold flex items-center gap-1 transition-colors"
-                                title="Create new category and assign to this book"
-                              >
-                                <FolderPlus className="w-3 h-3 text-emerald-500" />
-                                <span>New</span>
-                              </button>
-                            )}
-                          </div>
-                        )}
-
-                        {draft.totalPages > 0 && (
-                          <span className="text-[11px] font-mono text-dim">
-                            • {draft.totalPages} pages
-                          </span>
-                        )}
-                        {draft.suggestionSource && (
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-mono">
-                            Auto-tagged ({draft.suggestionSource})
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Tag className="w-3.5 h-3.5 text-sky-500 mr-0.5" />
-                        {draft.tags.map((t) => (
-                          <button
-                            key={t}
-                            type="button"
-                            disabled={draft.ingestStatus !== 'draft'}
-                            onClick={() => toggleDraftTag(draft.localKey, t)}
-                            className="px-2.5 py-0.5 rounded-lg bg-sky-500 text-slate-950 font-bold text-[11px] flex items-center gap-1"
-                          >
-                            <span>{t}</span>
-                            <X className="w-2.5 h-2.5" />
-                          </button>
-                        ))}
-
-                        {suggestedPool
-                          .filter((t) => !draft.tags.includes(t))
-                          .slice(0, 6)
-                          .map((t) => (
-                            <button
-                              key={t}
-                              type="button"
-                              disabled={draft.ingestStatus !== 'draft'}
-                              onClick={() => toggleDraftTag(draft.localKey, t)}
-                              className="px-2 py-0.5 rounded-lg bg-surface hover:bg-surface-elevated text-muted hover:text-main text-[11px] border border-subtle flex items-center gap-1"
-                            >
-                              <Plus className="w-2.5 h-2.5" />
-                              <span>{t}</span>
-                            </button>
-                          ))}
-
-                        {draft.ingestStatus === 'draft' && (
-                          <form
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              const clean = customInput.trim();
-                              if (clean && !draft.tags.includes(clean)) {
-                                toggleDraftTag(draft.localKey, clean);
-                              }
-                              setNewTagInputs((p) => ({ ...p, [draft.localKey]: '' }));
-                            }}
-                            className="inline-flex items-center"
-                          >
-                            <input
-                              type="text"
-                              value={customInput}
-                              onChange={(e) =>
-                                setNewTagInputs((p) => ({
-                                  ...p,
-                                  [draft.localKey]: e.target.value,
-                                }))
-                              }
-                              placeholder="+ Custom tag..."
-                              className="w-28 px-2 py-0.5 rounded-lg bg-surface dark:bg-black/25 border border-subtle text-[11px] text-main outline-none focus:border-sky-500"
-                            />
-                          </form>
-                        )}
-                      </div>
-                    </>
-                  )}
-
-                  {draft.ingestStatus === 'running' && (
-                    <div className="space-y-1.5 pt-1">
-                      <div className="flex items-center justify-between text-xs font-mono text-sky-700 dark:text-sky-300">
-                        <span className="flex items-center gap-1.5">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          {draft.ingestStep}
-                        </span>
-                        <span>{draft.ingestPercent}%</span>
-                      </div>
-                      <div className="w-full h-1.5 rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
-                        <div
-                          className="h-full bg-sky-500 transition-all duration-300"
-                          style={{ width: `${draft.ingestPercent || 5}%` }}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {draft.ingestStatus === 'done' && (
-                    <div className="flex items-center gap-2 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      <span>{draft.ingestStep}</span>
-                    </div>
-                  )}
-
-                  {draft.ingestStatus === 'error' && (
-                    <div className="flex items-center justify-between gap-2 text-xs text-rose-600 dark:text-rose-400">
-                      <span className="flex items-center gap-1.5">
-                        <AlertCircle className="w-4 h-4 shrink-0" />
-                        {draft.error}
-                      </span>
-                      <button
-                        onClick={() => runIngestForDraft(draft)}
-                        className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-700 dark:text-rose-200 font-semibold shrink-0"
-                      >
-                        Retry
-                      </button>
-                    </div>
-                  )}
-
-                  {!draft.isAnalyzing && draft.ingestStatus === 'draft' && (
-                    <div className="flex justify-end pt-1">
-                      <button
-                        disabled={isBatchIngesting || drafts.some((d) => d.ingestStatus === 'running')}
-                        onClick={() => runIngestForDraft(draft)}
-                        className={`px-3.5 py-1.5 rounded-xl font-semibold text-xs flex items-center gap-1.5 transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
-                          draft.duplicateAction === 'skip'
-                            ? 'bg-amber-500/20 hover:bg-amber-500 hover:text-slate-950 text-amber-700 dark:text-amber-400 border border-amber-500/40'
-                            : draft.duplicateAction === 'version'
-                            ? 'bg-purple-500/20 hover:bg-purple-600 hover:text-white text-purple-700 dark:text-purple-300 border border-purple-500/40'
-                            : 'bg-sky-500/20 hover:bg-sky-500 hover:text-slate-950 text-sky-700 dark:text-sky-300 border border-sky-500/40'
-                        }`}
-                      >
-                        {draft.duplicateAction === 'skip' ? (
-                          <>
-                            <SkipForward className="w-3.5 h-3.5" />
-                            <span>Skip (Already in Library)</span>
-                          </>
-                        ) : draft.duplicateAction === 'version' ? (
-                          <>
-                            <Plus className="w-3.5 h-3.5" />
-                            <span>Publish as New Edition</span>
-                          </>
-                        ) : (
-                          <>
-                            <Zap className="w-3.5 h-3.5" />
-                            <span>
-                              {draft.isDuplicate ? 'Re-OCR & Overwrite' : 'Extract, Linearize & Publish'}
-                            </span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
-                </div>
+                  draft={draft}
+                  allCategories={allCategories}
+                  suggestedPool={suggestedPool}
+                  customTagInput={newTagInputs[draft.localKey] || ''}
+                  isCreatingCategory={creatingCategoryFor === draft.localKey}
+                  newCategoryInput={newCategoryDraftInputs[draft.localKey] || ''}
+                  isBatchIngesting={isBatchIngesting}
+                  isAnyRunning={isAnyRunning}
+                  onUpdateDraft={updateDraft}
+                  onRemoveDraft={(key) =>
+                    setDrafts((prev) => prev.filter((x) => x.localKey !== key))
+                  }
+                  onSetDuplicateAction={setDraftDuplicateAction}
+                  onStartCreateCategory={setCreatingCategoryFor}
+                  onNewCategoryInputChange={(key, value) =>
+                    setNewCategoryDraftInputs((p) => ({ ...p, [key]: value }))
+                  }
+                  onCommitNewCategory={commitNewCategoryForDraft}
+                  onToggleTag={toggleDraftTag}
+                  onCustomTagInputChange={(key, value) =>
+                    setNewTagInputs((p) => ({ ...p, [key]: value }))
+                  }
+                  onRunIngest={(d) => void runIngestForDraft(d)}
+                />
               );
             })}
           </div>

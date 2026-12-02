@@ -17,6 +17,7 @@ Run together with Vite UI:
 
 import os
 import sys
+import time
 import uuid
 import json
 import shutil
@@ -57,16 +58,52 @@ from local_pipeline import (
 
 app = FastAPI(title="Clover Local 1-Click Hybrid Studio API", version="3.1.0")
 
+ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+    "https://rahathasan452.github.io",
+]
+extra_origin = os.environ.get("STUDIO_ALLOWED_ORIGIN", "").strip()
+if extra_origin and extra_origin not in ALLOWED_ORIGINS:
+    ALLOWED_ORIGINS.append(extra_origin)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 STAGED_FILES: Dict[str, Path] = {}
 JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _prune_jobs(max_jobs: int = 100) -> None:
+    if len(JOBS) <= max_jobs:
+        return
+    removable = [
+        jid for jid, j in JOBS.items() if j.get("status") in ("completed", "error")
+    ]
+    for jid in removable[: max(0, len(JOBS) - max_jobs)]:
+        JOBS.pop(jid, None)
+
+
+def _cleanup_stale_staging(max_age_hours: int = 24) -> None:
+    cutoff = time.time() - max_age_hours * 3600
+    try:
+        for entry in STAGING_DIR.iterdir():
+            if not entry.is_dir():
+                continue
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def _read_catalog() -> List[Dict[str, Any]]:
@@ -87,6 +124,8 @@ def _describe_local_engine() -> str:
 
 @app.on_event("startup")
 def _on_startup():
+    _cleanup_stale_staging(max_age_hours=24)
+
     def _bg_sync():
         try:
             env_cfg = load_env_config(ROOT_DIR / ".env")
@@ -218,6 +257,7 @@ def studio_start_ingest(req: IngestJobRequest):
             detail="Staged PDF file expired or not found. Please drop the PDF again.",
         )
 
+    _prune_jobs()
     job_id = uuid.uuid4().hex[:10]
     JOBS[job_id] = {
         "jobId": job_id,
@@ -284,6 +324,7 @@ class ReocrLibraryRequest(BaseModel):
 @app.post("/api/studio/reocr-library")
 @app.post("/api/studio/backfill-vectors")
 def studio_reocr_library(req: ReocrLibraryRequest):
+    _prune_jobs()
     job_id = uuid.uuid4().hex[:10]
     JOBS[job_id] = {
         "jobId": job_id,
@@ -396,15 +437,16 @@ def studio_update_book_metadata(req: UpdateBookMetadataRequest):
         except Exception as e:
             print(f"[!] Warning: failed to update cloud_index bundle: {e}")
 
-    # Manifest update if exists
+    # Manifest update if exists (bump updatedAt so client IndexedDB search bundle refreshes)
     manifest_p = INDEX_DIR / "manifest.json"
     if manifest_p.exists():
         try:
             manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+            manifest["updatedAt"] = int(time.time())
             if "books" in manifest and req.id in manifest["books"]:
                 if isinstance(manifest["books"][req.id], dict):
                     manifest["books"][req.id]["category"] = target_book["category"]
-                manifest_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+            manifest_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
         except Exception as e:
             print(f"[!] Warning: failed to update manifest: {e}")
 

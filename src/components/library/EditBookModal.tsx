@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   X,
   Plus,
@@ -6,13 +6,11 @@ import {
   FolderPlus,
   CheckCircle2,
   Loader2,
-  BookOpen,
-  Cloud,
-  HardDrive,
 } from 'lucide-react';
 import { Modal } from '../common/Modal';
 import { Book } from '../../types/book';
 import { resolveAssetUrl } from '../../services/hfStorage';
+import { getCustomCategories, saveCustomCategory } from '../../services/studioApi';
 
 interface EditBookModalProps {
   isOpen: boolean;
@@ -31,8 +29,6 @@ interface EditBookModalProps {
     }
   ) => Promise<{ success: boolean; syncedToDisk: boolean; syncedToHf: boolean }>;
 }
-
-const CUSTOM_CATS_STORAGE = 'clover_studio_custom_categories';
 
 export function EditBookModal({
   isOpen,
@@ -57,13 +53,22 @@ export function EditBookModal({
     type: 'success' | 'error';
     msg: string;
   } | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
 
   // Sync state whenever the target book changes
   useEffect(() => {
     if (book && isOpen) {
       setTitle(book.title || '');
       setAuthor(book.author || '');
-      setCategory(book.category || 'Trading');
+      setCategory(book.category || allCategories[0] || 'Uncategorized');
       setTags(Array.isArray(book.tags) ? [...book.tags] : []);
       setDescription(book.description || '');
       setIsCreatingCategory(false);
@@ -71,18 +76,13 @@ export function EditBookModal({
       setCustomTagInput('');
       setNotice(null);
     }
-  }, [book, isOpen]);
+  }, [book, isOpen, allCategories]);
 
   // Combine known categories with any locally created custom categories
   const categoryOptions = useMemo(() => {
     const set = new Set<string>();
     for (const c of allCategories) if (c?.trim()) set.add(c.trim());
-    try {
-      const stored: string[] = JSON.parse(
-        localStorage.getItem(CUSTOM_CATS_STORAGE) || '[]'
-      );
-      for (const c of stored) if (c?.trim()) set.add(c.trim());
-    } catch {}
+    for (const c of getCustomCategories()) if (c?.trim()) set.add(c.trim());
     if (category?.trim()) set.add(category.trim());
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [allCategories, category]);
@@ -110,17 +110,7 @@ export function EditBookModal({
     const clean = newCategoryInput.trim();
     if (clean) {
       setCategory(clean);
-      try {
-        const stored: string[] = JSON.parse(
-          localStorage.getItem(CUSTOM_CATS_STORAGE) || '[]'
-        );
-        if (!stored.includes(clean)) {
-          localStorage.setItem(
-            CUSTOM_CATS_STORAGE,
-            JSON.stringify([...stored, clean])
-          );
-        }
-      } catch {}
+      saveCustomCategory(clean);
     }
     setIsCreatingCategory(false);
     setNewCategoryInput('');
@@ -159,7 +149,10 @@ export function EditBookModal({
         });
       }
 
-      setTimeout(() => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+      closeTimerRef.current = window.setTimeout(() => {
         onClose();
       }, 700);
     } catch (err: any) {
@@ -242,7 +235,7 @@ export function EditBookModal({
             Category
           </label>
           {isCreatingCategory ? (
-            <div className="flex items-center gap-1.5 animate-fadeIn">
+            <div className="flex items-center gap-1.5 animate-fade-in">
               <FolderPlus className="w-4 h-4 text-emerald-500 shrink-0" />
               <input
                 type="text"

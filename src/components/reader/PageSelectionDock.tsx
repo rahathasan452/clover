@@ -129,18 +129,22 @@ export function PageSelectionDock({
 
           {/* Advanced / Preview Modal Button */}
           <button
+            type="button"
             onClick={onOpenAdvancedModal}
+            aria-label="Preview screenshot and customize layout"
             title="Preview screenshot & customize layout/quality"
-            className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-muted hover:text-main border border-subtle transition-colors"
+            className="p-2 rounded-xl bg-surface hover:bg-surface-elevated text-muted hover:text-main border border-subtle transition-colors"
           >
-            <SlidersHorizontal className="w-4 h-4 text-sky-400" />
+            <SlidersHorizontal className="w-4 h-4 text-sky-500" />
           </button>
 
           {/* Exit Selection Mode */}
           <button
+            type="button"
             onClick={onExitSelectionMode}
+            aria-label="Exit page selection mode"
             title="Exit page selection mode"
-            className="p-2 rounded-xl bg-white/5 hover:bg-rose-500/15 text-muted hover:text-rose-400 border border-subtle hover:border-rose-500/30 transition-colors"
+            className="p-2 rounded-xl bg-surface hover:bg-rose-500/15 text-muted hover:text-rose-500 border border-subtle hover:border-rose-500/30 transition-colors"
           >
             <X className="w-4 h-4" />
           </button>

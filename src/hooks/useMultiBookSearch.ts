@@ -12,9 +12,8 @@ import {
   resolveLocalPath,
   getAuthHeaders,
 } from '../services/hfStorage';
+import { CLOUD_INDEX_IDB_KEY } from '../services/pdfCacheService';
 import { get as getIDB, set as setIDB } from 'idb-keyval';
-
-const CLOUD_INDEX_IDB_KEY = 'clover_cloud_index_v3';
 
 async function decompressGzipJson(res: Response): Promise<any> {
   const buf = await res.arrayBuffer();
@@ -33,7 +32,11 @@ async function decompressGzipJson(res: Response): Promise<any> {
 export function useMultiBookSearch(books: Book[]) {
   const workerRef = useRef<Worker | null>(null);
   const latestMessageIdRef = useRef<number>(0);
+  const booksRef = useRef<Book[]>(books);
+  booksRef.current = books;
+  const completedInitRef = useRef<{ version: number } | null>(null);
 
+  const [indexVersion, setIndexVersion] = useState(0);
   const [isIndexLoaded, setIsIndexLoaded] = useState(false);
   const [indexedBooksCount, setIndexedBooksCount] = useState(0);
   const [isSearching, setIsSearching] = useState(false);
@@ -49,11 +52,14 @@ export function useMultiBookSearch(books: Book[]) {
 
   const enrichGroupsWithCatalog = useCallback(
     (rawGrouped: SearchResultsGrouped[]): SearchResultsGrouped[] => {
+      const currentBooks = booksRef.current;
       return (rawGrouped || []).map((group) => {
-        const book = books.find((b) => b.id === group.bookId);
+        const book = currentBooks.find((b) => b.id === group.bookId);
         const cat = book?.category || group.category || 'Uncategorized';
         return {
           ...group,
+          bookTitle: book?.title || group.bookTitle,
+          author: book?.author || group.author,
           category: cat,
           coverUrl: book?.coverUrl,
           hits: (group.hits || []).map((h) => ({
@@ -63,10 +69,10 @@ export function useMultiBookSearch(books: Book[]) {
         };
       });
     },
-    [books]
+    []
   );
 
-  // Initialize Web Worker
+  // Initialize Web Worker ONCE per hook mount so catalog metadata edits never wipe ONNX models
   useEffect(() => {
     const worker = new Worker(
       new URL('../workers/search.worker.ts', import.meta.url),
@@ -105,13 +111,21 @@ export function useMultiBookSearch(books: Book[]) {
 
     return () => {
       worker.terminate();
+      workerRef.current = null;
+      completedInitRef.current = null;
     };
   }, [enrichGroupsWithCatalog]);
+
+  const reloadIndex = useCallback(() => {
+    completedInitRef.current = null;
+    setIndexVersion((v) => v + 1);
+  }, []);
 
   // Load Pre-Built Unified Index Bundle (`data/cloud_index/{manifest.json, passages.json.gz, vectors.bin}`)
   // Works online from ANY phone, tablet, or laptop via HF Dataset CDN (and locally when `source === 'local'`)!
   useEffect(() => {
     if (!books || books.length === 0 || !workerRef.current) return;
+    if (completedInitRef.current?.version === indexVersion) return;
     let isCancelled = false;
 
     async function initIndex() {
@@ -146,6 +160,7 @@ export function useMultiBookSearch(books: Book[]) {
             cachedBundle.vectorsBuffer?.byteLength > 12
           ) {
             if (!isCancelled && workerRef.current) {
+              completedInitRef.current = { version: indexVersion };
               const vecCopy = cachedBundle.vectorsBuffer.slice(0);
               workerRef.current.postMessage(
                 {
@@ -192,6 +207,7 @@ export function useMultiBookSearch(books: Book[]) {
               });
 
               if (!isCancelled && workerRef.current) {
+                completedInitRef.current = { version: indexVersion };
                 const vecCopy = vecBuf.slice(0);
                 workerRef.current.postMessage(
                   {
@@ -222,6 +238,7 @@ export function useMultiBookSearch(books: Book[]) {
           !isCancelled &&
           workerRef.current
         ) {
+          completedInitRef.current = { version: indexVersion };
           const vecCopy = offlineBundle.vectorsBuffer.slice(0);
           workerRef.current.postMessage(
             {
@@ -279,6 +296,9 @@ export function useMultiBookSearch(books: Book[]) {
       await Promise.all(
         Array.from({ length: Math.min(concurrency, books.length) }, workerLoop)
       );
+      if (!isCancelled) {
+        completedInitRef.current = { version: indexVersion };
+      }
     }
 
     void initIndex();
@@ -286,7 +306,7 @@ export function useMultiBookSearch(books: Book[]) {
     return () => {
       isCancelled = true;
     };
-  }, [books]);
+  }, [books, indexVersion]);
 
   const warmupVectorModel = useCallback((force: boolean = false) => {
     workerRef.current?.postMessage({
@@ -370,6 +390,7 @@ export function useMultiBookSearch(books: Book[]) {
     search,
     clearSearch,
     warmupVectorModel,
+    reloadIndex,
     groupedResults,
     totalMatches,
     activeQuery,

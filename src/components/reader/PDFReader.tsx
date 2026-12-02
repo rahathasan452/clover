@@ -1,22 +1,19 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import * as pdfjsLib from 'pdfjs-dist';
 import { Book } from '../../types/book';
 import { ReaderTheme, ViewMode, HighlightTarget, Bookmark } from '../../types/reader';
-import {
-  loadPDFDocument,
-  PageRenderScheduler,
-  StreamStats,
-} from '../../services/pdfService';
+import { BBox } from '../../types/layout';
+import { PageRenderScheduler } from '../../services/pdfService';
 import {
   isBookSavedOffline,
   saveBookOffline,
   removeOfflineBook,
 } from '../../services/pdfCacheService';
-import { resolveAssetUrl, getAuthHeaders } from '../../services/hfStorage';
+import { resolveAssetUrl, resolveLocalPath, getAuthHeaders } from '../../services/hfStorage';
 import {
   saveReadingProgress,
   getAllBookmarks,
   toggleBookmark,
+  removeBookmark,
   getSavedViewMode,
   saveViewMode,
 } from '../../services/storageService';
@@ -24,6 +21,9 @@ import {
   renderMultiPageScreenshot,
   copyScreenshotToClipboard,
 } from '../../services/screenshotService';
+import { usePdfDocument } from '../../hooks/reader/usePdfDocument';
+import { useReaderKeyboard } from '../../hooks/reader/useReaderKeyboard';
+import { useTextSelectionDock } from '../../hooks/reader/useTextSelectionDock';
 import { PDFPage } from './PDFPage';
 import { ReaderToolbar } from './ReaderToolbar';
 import { TOCDrawer } from './TOCDrawer';
@@ -37,17 +37,19 @@ import {
   removeHighlightsOnPage,
 } from '../../services/highlightService';
 import { Toast, ToastState } from '../common/Toast';
-import { Loader2, AlertCircle, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Loader2, AlertCircle, ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react';
 
 const EMPTY_HIGHLIGHTS: UserHighlight[] = [];
+const EMPTY_BBOXES: BBox[] = [];
 
 interface PDFReaderProps {
   book: Book;
   initialPage?: number;
   highlightTarget?: HighlightTarget | null;
   currentTheme: ReaderTheme;
+  disableShortcuts?: boolean;
   onThemeChange: (theme: ReaderTheme) => void;
-  onOpenSearch: (bookIdFilter?: string, categoryFilter?: string) => void;
+  onOpenSearch: (bookIdFilter?: string, categoryFilter?: string, initialQuery?: string) => void;
   onBackToLibrary: () => void;
   onEditBook?: (book: Book) => void;
   onPageSync?: (page: number) => void;
@@ -58,15 +60,13 @@ export function PDFReader({
   initialPage = 1,
   highlightTarget,
   currentTheme,
+  disableShortcuts = false,
   onThemeChange,
   onOpenSearch,
   onBackToLibrary,
   onEditBook,
   onPageSync,
 }: PDFReaderProps) {
-  const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState<number>(
     highlightTarget?.page || initialPage || 1
   );
@@ -79,6 +79,60 @@ export function PDFReader({
     getBookHighlights(book.id)
   );
 
+  // Measured unscaled PDF page dimensions (default US Letter 612x792pt until active page measures)
+  const [basePagePt, setBasePagePt] = useState<{ w: number; h: number }>({
+    w: 612,
+    h: 792,
+  });
+
+  // Offline & Multi-page screenshot state
+  const [isOfflineSaved, setIsOfflineSaved] = useState<boolean>(() =>
+    isBookSavedOffline(book.id)
+  );
+  const [offlineSavingProgress, setOfflineSavingProgress] = useState<number | null>(null);
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedPages, setSelectedPages] = useState<number[]>([]);
+  const [isScreenshotModalOpen, setIsScreenshotModalOpen] = useState(false);
+  const [isQuickCapturing, setIsQuickCapturing] = useState(false);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const scheduler = useMemo(() => new PageRenderScheduler(), [book.id]);
+  const renderedPagesSetRef = useRef<Set<number>>(new Set());
+  const currentPageRef = useRef<number>(currentPage);
+  currentPageRef.current = currentPage;
+
+  const hasMeasuredBookRef = useRef(false);
+  useEffect(() => {
+    hasMeasuredBookRef.current = false;
+  }, [book.id]);
+
+  const handleInitialMeasure = useCallback((wPt: number, hPt: number) => {
+    hasMeasuredBookRef.current = true;
+    setBasePagePt({ w: wPt, h: hPt });
+  }, []);
+
+  const handleMobileAutoFit = useCallback((mobileScale: number) => {
+    setScale(mobileScale);
+  }, []);
+
+  // Load & manage PDFDocumentProxy lifecycle (destroys cleanly on unmount or book switch)
+  const {
+    pdfDoc,
+    isLoading,
+    error,
+    streamStats,
+    retry: retryLoadPdf,
+  } = usePdfDocument({
+    book,
+    initialTargetPage: highlightTarget?.page || initialPage || 1,
+    containerRef,
+    onBasePageMeasured: handleInitialMeasure,
+    onMobileAutoFit: handleMobileAutoFit,
+  });
+
+  const effectiveTotalPages = pdfDoc?.numPages || book.totalPages || 1;
+
   // Group highlights by page number with a stable map to avoid PDFPage re-renders
   const pageHighlights = useMemo(() => {
     const map = new Map<number, UserHighlight[]>();
@@ -90,13 +144,12 @@ export function PDFReader({
     return map;
   }, [userHighlights]);
 
-  // Edge-style Floating Text Selection Dock state
-  const [selectionDock, setSelectionDock] = useState<{
-    text: string;
-    pageNumber: number;
-    position: { top: number; left: number };
-    rects: { x: number; y: number; w: number; h: number }[];
-  } | null>(null);
+  const selectedPagesSet = useMemo(() => new Set(selectedPages), [selectedPages]);
+
+  const { selectionDock, clearSelectionDock } = useTextSelectionDock(
+    containerRef,
+    currentPageRef
+  );
 
   const hasExistingHighlight = useMemo(() => {
     if (!selectionDock) return false;
@@ -143,41 +196,13 @@ export function PDFReader({
     [book.id]
   );
 
-  // Measured unscaled PDF page dimensions (default US Letter 612x792pt until active page measures)
-  const [basePagePt, setBasePagePt] = useState<{ w: number; h: number }>({
-    w: 612,
-    h: 792,
-  });
-
-  // Offline & Streaming Telemetry
-  const [isOfflineSaved, setIsOfflineSaved] = useState<boolean>(() =>
-    isBookSavedOffline(book.id)
-  );
-  const [offlineSavingProgress, setOfflineSavingProgress] = useState<number | null>(null);
-  const [streamStats, setStreamStats] = useState<StreamStats | null>(null);
-
-  // Multi-Page Screenshot & Selection state
-  const [isSelectionMode, setIsSelectionMode] = useState(false);
-  const [selectedPages, setSelectedPages] = useState<number[]>([]);
-  const [isScreenshotModalOpen, setIsScreenshotModalOpen] = useState(false);
-  const [isQuickCapturing, setIsQuickCapturing] = useState(false);
-  const [toast, setToast] = useState<ToastState | null>(null);
-
-  const containerRef = useRef<HTMLDivElement>(null);
-  const scheduler = useMemo(() => new PageRenderScheduler(), [book.id]);
-  const renderedPagesSetRef = useRef<Set<number>>(new Set());
-
   useEffect(() => {
     return () => {
       scheduler.destroy();
     };
   }, [scheduler]);
 
-  const currentPageRef = useRef<number>(currentPage);
-  currentPageRef.current = currentPage;
-
   useEffect(() => {
-    // Ensure window itself is scrolled to top when opening reader so toolbar is always visible
     window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
   }, [book.id]);
 
@@ -185,7 +210,6 @@ export function PDFReader({
     onPageSync?.(currentPage);
   }, [currentPage, onPageSync]);
 
-  // Keep priority queue locked onto currentPage FIRST
   useEffect(() => {
     scheduler.setActivePage(currentPage, renderedPagesSetRef.current.has(currentPage));
   }, [scheduler, currentPage]);
@@ -205,6 +229,9 @@ export function PDFReader({
       behavior: smooth ? 'smooth' : 'auto',
     });
   }, []);
+
+  const isScrollingProgrammatically = useRef(false);
+  const userScrolledSinceJumpRef = useRef(false);
 
   // Keep reader locked onto currentPage ONLY when zooming, rotating, or switching view mode
   useEffect(() => {
@@ -235,90 +262,12 @@ export function PDFReader({
     setUserHighlights(getBookHighlights(book.id));
   }, [book.id]);
 
-  const hasMeasuredBookRef = useRef(false);
-  useEffect(() => {
-    hasMeasuredBookRef.current = false;
-  }, [book.id]);
-
-  // Load PDF document via Linearized CachedRangeTransport (fetches ONLY first 128 KB + current page!)
-  useEffect(() => {
-    let isCancelled = false;
-    setIsLoading(true);
-    setError(null);
-    setStreamStats(null);
-
-    const cleanPath = (book.pdfUrl || `data/pdfs/${book.id}.pdf`).replace(/^\//, '');
-    const pdfUrl = resolveAssetUrl(cleanPath);
-    const headers = getAuthHeaders();
-
-    const finalizeDoc = async (doc: pdfjsLib.PDFDocumentProxy) => {
-      if (isCancelled) return;
-      try {
-        const probePage = Math.max(
-          1,
-          Math.min(doc.numPages, highlightTarget?.page || initialPage || 1)
-        );
-        const firstPage = await doc.getPage(probePage);
-        if (isCancelled) return;
-        const vp1 = firstPage.getViewport({ scale: 1, rotation: 0 });
-        if (vp1.width > 50 && vp1.height > 50) {
-          hasMeasuredBookRef.current = true;
-          setBasePagePt({ w: vp1.width, h: vp1.height });
-          // Auto-fit PDF page cleanly to mobile screens so pages never overflow awkwardly on load
-          if (typeof window !== 'undefined' && window.innerWidth < 768) {
-            const availW = (containerRef.current?.clientWidth || window.innerWidth) - 16;
-            const mobileScale = Math.max(0.35, Math.min(1.5, availW / vp1.width));
-            setScale(parseFloat(mobileScale.toFixed(2)));
-          }
-        }
-      } catch {
-        // Fallback to default page dimensions
-      }
-      if (!isCancelled) {
-        setPdfDoc(doc);
-        setIsLoading(false);
-      }
-    };
-
-    loadPDFDocument(pdfUrl, {
-      bookId: book.id,
-      knownFileSize: book.fileSize,
-      httpHeaders: headers,
-      onStreamStats: (stats) => {
-        if (!isCancelled) setStreamStats(stats);
-      },
-    })
-      .then(finalizeDoc)
-      .catch(() => {
-        return loadPDFDocument(`/${cleanPath}`, {
-          bookId: book.id,
-          knownFileSize: book.fileSize,
-          onStreamStats: (stats) => {
-            if (!isCancelled) setStreamStats(stats);
-          },
-        })
-          .then(finalizeDoc)
-          .catch((err) => {
-            if (!isCancelled) {
-              console.error('PDF loading error:', err);
-              setError(err.message || 'Failed to stream PDF document');
-              setIsLoading(false);
-            }
-          });
-      });
-
-    return () => {
-      isCancelled = true;
-    };
-  }, [book.id, book.pdfUrl, book.fileSize]);
-
   const handleViewModeChange = useCallback((mode: ViewMode) => {
     setViewMode(mode);
     saveViewMode(mode);
   }, []);
 
   const handlePageMeasured = useCallback((wPt: number, hPt: number) => {
-    // Only set baseline placeholder size once so varying-height pages later never jump scrollTop
     if (!hasMeasuredBookRef.current && wPt > 50 && hPt > 50) {
       hasMeasuredBookRef.current = true;
       setBasePagePt({ w: wPt, h: hPt });
@@ -333,15 +282,12 @@ export function PDFReader({
     [scheduler]
   );
 
-  const isScrollingProgrammatically = useRef(false);
-  const userScrolledSinceJumpRef = useRef(false);
-
   // Navigate / Scroll to page reliably (optionally focusing a specific normalized y-fraction for search BBoxes)
   const scrollToPage = useCallback(
     (pageNum: number, smooth: boolean = true, focusBBoxY?: number) => {
-      const clamped = Math.max(1, Math.min(book.totalPages, pageNum));
+      const clamped = Math.max(1, Math.min(effectiveTotalPages, pageNum));
       setCurrentPage(clamped);
-      saveReadingProgress(book.id, clamped, book.totalPages);
+      saveReadingProgress(book.id, clamped, effectiveTotalPages);
 
       const container = containerRef.current;
       if (viewMode === 'single' || viewMode === 'dual') {
@@ -350,7 +296,10 @@ export function PDFReader({
             const pageEl = document.getElementById(`pdf-page-${clamped}`);
             if (pageEl) {
               const offset = pageEl.offsetHeight * focusBBoxY - container.clientHeight * 0.35;
-              container.scrollTo({ top: Math.max(0, offset), behavior: smooth ? 'smooth' : 'auto' });
+              container.scrollTo({
+                top: Math.max(0, offset),
+                behavior: smooth ? 'smooth' : 'auto',
+              });
             }
           });
         } else {
@@ -367,8 +316,10 @@ export function PDFReader({
           if (focusBBoxY !== undefined) {
             const containerRect = container.getBoundingClientRect();
             const elRect = pageElement.getBoundingClientRect();
-            const bboxOffset = pageElement.offsetHeight * focusBBoxY - container.clientHeight * 0.38;
-            const targetTop = container.scrollTop + (elRect.top - containerRect.top) + bboxOffset;
+            const bboxOffset =
+              pageElement.offsetHeight * focusBBoxY - container.clientHeight * 0.38;
+            const targetTop =
+              container.scrollTop + (elRect.top - containerRect.top) + bboxOffset;
             container.scrollTo({
               top: Math.max(0, targetTop),
               behavior: smooth ? 'smooth' : 'auto',
@@ -391,7 +342,7 @@ export function PDFReader({
 
       performScroll();
     },
-    [book.id, book.totalPages, viewMode, scrollContainerToElement]
+    [book.id, effectiveTotalPages, viewMode, scrollContainerToElement]
   );
 
   // Jump ONLY once per initial book open or per unique search hit (never snap back when scrolling past!)
@@ -410,7 +361,8 @@ export function PDFReader({
     if (!pdfDoc) return;
 
     if (highlightTarget?.page) {
-      const hitKey = highlightTarget.hitId ?? `${highlightTarget.page}:${highlightTarget.searchQuery || ''}`;
+      const hitKey =
+        highlightTarget.hitId ?? `${highlightTarget.page}:${highlightTarget.searchQuery || ''}`;
       const isNewHit = lastJumpedHitIdRef.current !== hitKey;
 
       if (isNewHit) {
@@ -424,8 +376,6 @@ export function PDFReader({
         return;
       }
 
-      // If refineWordHighlightsForHit refined bboxes shortly after jump and user hasn't scrolled away yet,
-      // gently center once onto the exact word bbox without re-jumping pages
       if (
         !userScrolledSinceJumpRef.current &&
         hasCenteredBboxForHitRef.current !== hitKey &&
@@ -463,7 +413,7 @@ export function PDFReader({
           const approxPagePitch = currentH * scale + 24;
           const centerGuess = Math.max(
             1,
-            Math.min(book.totalPages, Math.floor((scrollTop + 220) / approxPagePitch) + 1)
+            Math.min(effectiveTotalPages, Math.floor((scrollTop + 220) / approxPagePitch) + 1)
           );
 
           const containerRect = container.getBoundingClientRect();
@@ -472,18 +422,17 @@ export function PDFReader({
           let bestPage = currentPageRef.current;
           let minDistance = Infinity;
 
-          // Inspect both centerGuess (±10) and currentPage (±6) so mixed page sizes never lose tracking
           const candidatePages = new Set<number>();
           for (
             let p = Math.max(1, centerGuess - 10);
-            p <= Math.min(book.totalPages, centerGuess + 10);
+            p <= Math.min(effectiveTotalPages, centerGuess + 10);
             p++
           ) {
             candidatePages.add(p);
           }
           for (
             let p = Math.max(1, currentPageRef.current - 6);
-            p <= Math.min(book.totalPages, currentPageRef.current + 6);
+            p <= Math.min(effectiveTotalPages, currentPageRef.current + 6);
             p++
           ) {
             candidatePages.add(p);
@@ -507,7 +456,7 @@ export function PDFReader({
 
           setCurrentPage((prev) => {
             if (prev !== bestPage) {
-              saveReadingProgress(book.id, bestPage, book.totalPages);
+              saveReadingProgress(book.id, bestPage, effectiveTotalPages);
               return bestPage;
             }
             return prev;
@@ -521,7 +470,7 @@ export function PDFReader({
 
     container.addEventListener('scroll', handleScroll, { passive: true });
     return () => container.removeEventListener('scroll', handleScroll);
-  }, [pdfDoc, book.id, book.totalPages, viewMode, basePagePt.h, basePagePt.w, scale, rotation]);
+  }, [pdfDoc, book.id, effectiveTotalPages, viewMode, basePagePt.h, basePagePt.w, scale, rotation]);
 
   // Save or remove full offline copy in IndexedDB
   const handleToggleOfflineSave = useCallback(async () => {
@@ -539,6 +488,7 @@ export function PDFReader({
 
     const cleanPath = (book.pdfUrl || `data/pdfs/${book.id}.pdf`).replace(/^\//, '');
     const primaryUrl = resolveAssetUrl(cleanPath);
+    const localFallbackUrl = resolveLocalPath(cleanPath);
     const headers = getAuthHeaders();
 
     try {
@@ -548,7 +498,7 @@ export function PDFReader({
           setOfflineSavingProgress(pct);
         });
       } catch {
-        await saveBookOffline(book.id, `/${cleanPath}`, {}, (pct) => {
+        await saveBookOffline(book.id, localFallbackUrl, {}, (pct) => {
           setOfflineSavingProgress(pct);
         });
       }
@@ -567,16 +517,25 @@ export function PDFReader({
     }
   }, [book.id, book.pdfUrl, book.title, isOfflineSaved, offlineSavingProgress]);
 
-  // Bookmark Toggle
-  const handleToggleBookmark = () => {
+  // Bookmark Toggle & Remove
+  const handleToggleBookmark = useCallback(() => {
     toggleBookmark(book.id, currentPage);
     setBookmarks(getAllBookmarks(book.id));
-  };
+  }, [book.id, currentPage]);
+
+  const handleRemoveBookmark = useCallback(
+    (bookmarkId: string) => {
+      const updated = removeBookmark(book.id, bookmarkId);
+      setBookmarks(updated);
+      setToast({ message: 'Bookmark removed', type: 'info' });
+    },
+    [book.id]
+  );
 
   const isCurrentPageBookmarked = bookmarks.some((b) => b.page === currentPage);
 
   // Fit to screen width (handles rotation & dual spread)
-  const handleFitWidth = () => {
+  const handleFitWidth = useCallback(() => {
     if (containerRef.current) {
       const isRotatedSideways = rotation === 90 || rotation === 270;
       const pageWidth = isRotatedSideways ? basePagePt.h : basePagePt.w;
@@ -586,88 +545,12 @@ export function PDFReader({
       const targetScale = Math.max(0.3, Math.min(2.5, containerWidth / divisor));
       setScale(parseFloat(targetScale.toFixed(2)));
     }
-  };
+  }, [rotation, basePagePt.h, basePagePt.w, viewMode]);
 
   // Rotate PDF by 90 degrees clockwise (0 -> 90 -> 180 -> 270)
   const handleRotate = useCallback(() => {
     setRotation((r) => (r + 90) % 360);
   }, []);
-
-  // Edge-style text selection listener on PDF pages
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-
-    const handleMouseUp = () => {
-      const sel = window.getSelection();
-      if (!sel || sel.isCollapsed) return;
-
-      const rawText = sel.toString().trim();
-      if (!rawText) return;
-
-      const anchorNode = sel.anchorNode;
-      const focusNode = sel.focusNode;
-      const anchorEl = (anchorNode instanceof HTMLElement ? anchorNode : anchorNode?.parentElement) as HTMLElement | null;
-      const focusEl = (focusNode instanceof HTMLElement ? focusNode : focusNode?.parentElement) as HTMLElement | null;
-
-      const pageEl = anchorEl?.closest('[id^="pdf-page-"]') || focusEl?.closest('[id^="pdf-page-"]');
-      if (!pageEl) return;
-
-      const pageIdMatch = pageEl.id.match(/pdf-page-(\d+)/);
-      const pageNum = pageIdMatch ? parseInt(pageIdMatch[1], 10) : currentPage;
-
-      try {
-        const range = sel.getRangeAt(0);
-        const clientRect = range.getBoundingClientRect();
-        if (clientRect.width === 0 && clientRect.height === 0) return;
-
-        const pageBox = pageEl.getBoundingClientRect();
-        const rawRects = Array.from(range.getClientRects());
-        const normalizedRects = rawRects.map((r) => ({
-          x: Math.max(0, (r.left - pageBox.left) / pageBox.width),
-          y: Math.max(0, (r.top - pageBox.top) / pageBox.height),
-          w: Math.min(1, r.width / pageBox.width),
-          h: Math.min(1, r.height / pageBox.height),
-        }));
-
-        const dockWidth = 330;
-        const dockHeight = 44;
-        let top = clientRect.top - dockHeight - 12;
-        if (top < 65) {
-          top = clientRect.bottom + 12;
-        }
-        let left = clientRect.left + clientRect.width / 2 - dockWidth / 2;
-        left = Math.max(16, Math.min(window.innerWidth - dockWidth - 16, left));
-
-        setSelectionDock({
-          text: rawText,
-          pageNumber: pageNum,
-          position: { top, left },
-          rects: normalizedRects,
-        });
-      } catch (err) {
-        console.warn('Selection positioning error:', err);
-      }
-    };
-
-    const handleMouseDown = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      if (target.closest('.text-selection-dock')) {
-        return;
-      }
-      setSelectionDock(null);
-    };
-
-    container.addEventListener('mouseup', handleMouseUp);
-    container.addEventListener('touchend', handleMouseUp);
-    document.addEventListener('mousedown', handleMouseDown);
-
-    return () => {
-      container.removeEventListener('mouseup', handleMouseUp);
-      container.removeEventListener('touchend', handleMouseUp);
-      document.removeEventListener('mousedown', handleMouseDown);
-    };
-  }, [currentPage]);
 
   // Multi-Page Screenshot Handlers
   const handleToggleSelectionMode = useCallback(() => {
@@ -694,8 +577,8 @@ export function PDFReader({
   }, [currentPage, handleToggleSelectPage]);
 
   const handleSelectAllPages = useCallback(() => {
-    setSelectedPages(Array.from({ length: book.totalPages }, (_, i) => i + 1));
-  }, [book.totalPages]);
+    setSelectedPages(Array.from({ length: effectiveTotalPages }, (_, i) => i + 1));
+  }, [effectiveTotalPages]);
 
   const handleClearSelectedPages = useCallback(() => {
     setSelectedPages([]);
@@ -750,89 +633,31 @@ export function PDFReader({
     setIsScreenshotModalOpen(true);
   }, [currentPage, selectedPages.length]);
 
-  // Keyboard Shortcuts
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement).tagName)) {
-        return;
-      }
-
-      switch (e.key) {
-        case '[':
-        case 'ArrowLeft':
-          if (viewMode === 'dual') {
-            const prevSpread = Math.max(1, (currentPage % 2 === 1 ? currentPage : currentPage - 1) - 2);
-            scrollToPage(prevSpread, false);
-          } else if (currentPage > 1) {
-            scrollToPage(currentPage - 1, viewMode !== 'single');
-          }
-          break;
-        case ']':
-        case 'ArrowRight':
-          if (viewMode === 'dual') {
-            const leftPage = currentPage % 2 === 1 ? currentPage : currentPage - 1;
-            const nextSpread = Math.min(book.totalPages, leftPage + 2);
-            scrollToPage(nextSpread, false);
-          } else if (currentPage < book.totalPages) {
-            scrollToPage(currentPage + 1, viewMode !== 'single');
-          }
-          break;
-        case 'r':
-        case 'R':
-          e.preventDefault();
-          handleRotate();
-          break;
-        case 't':
-        case 'T':
-          setIsTOCSidebarOpen((prev) => !prev);
-          break;
-        case 'b':
-        case 'B':
-          handleToggleBookmark();
-          break;
-        case 's':
-        case 'S':
-          e.preventDefault();
-          handleToggleSelectionMode();
-          break;
-        case '/':
-          e.preventDefault();
-          onOpenSearch(book.id, book.category);
-          break;
-        case 'Escape':
-          if (isScreenshotModalOpen) {
-            setIsScreenshotModalOpen(false);
-          } else if (selectionDock) {
-            setSelectionDock(null);
-          } else if (isSelectionMode) {
-            setIsSelectionMode(false);
-          } else if (isTOCSidebarOpen) {
-            setIsTOCSidebarOpen(false);
-          } else {
-            onBackToLibrary();
-          }
-          break;
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [
+  // Keyboard Shortcuts (respecting modals & browser modifiers)
+  useReaderKeyboard({
+    disabled: disableShortcuts,
     currentPage,
-    book.totalPages,
-    book.id,
-    book.category,
+    totalPages: effectiveTotalPages,
     viewMode,
-    isTOCSidebarOpen,
-    isSelectionMode,
+    scale,
     isScreenshotModalOpen,
-    selectionDock,
-    scrollToPage,
-    handleRotate,
-    onOpenSearch,
+    hasSelectionDock: Boolean(selectionDock),
+    isSelectionMode,
+    isTOCSidebarOpen,
+    onScrollToPage: scrollToPage,
+    onZoomChange: setScale,
+    onFitWidth: handleFitWidth,
+    onRotate: handleRotate,
+    onToggleTOC: () => setIsTOCSidebarOpen((prev) => !prev),
+    onToggleBookmark: handleToggleBookmark,
+    onToggleSelectionMode: handleToggleSelectionMode,
+    onOpenSearch: () => onOpenSearch(book.id, book.category),
+    onCloseScreenshotModal: () => setIsScreenshotModalOpen(false),
+    onCloseSelectionDock: clearSelectionDock,
+    onExitSelectionMode: () => setIsSelectionMode(false),
+    onCloseTOC: () => setIsTOCSidebarOpen(false),
     onBackToLibrary,
-    handleToggleSelectionMode,
-  ]);
+  });
 
   const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
 
@@ -855,7 +680,6 @@ export function PDFReader({
       const start = touchStartRef.current;
       touchStartRef.current = null;
 
-      // Ignore swipe if user is selecting text or zoomed in horizontally
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
       const container = containerRef.current;
@@ -869,14 +693,14 @@ export function PDFReader({
 
       if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.8) {
         const step = viewMode === 'dual' ? 2 : 1;
-        if (dx < 0 && currentPage < book.totalPages) {
-          scrollToPage(Math.min(book.totalPages, currentPage + step), false);
+        if (dx < 0 && currentPage < effectiveTotalPages) {
+          scrollToPage(Math.min(effectiveTotalPages, currentPage + step), false);
         } else if (dx > 0 && currentPage > 1) {
           scrollToPage(Math.max(1, currentPage - step), false);
         }
       }
     },
-    [viewMode, currentPage, book.totalPages, scrollToPage]
+    [viewMode, currentPage, effectiveTotalPages, scrollToPage]
   );
 
   const isRotatedSideways = rotation === 90 || rotation === 270;
@@ -891,7 +715,7 @@ export function PDFReader({
       <ReaderToolbar
         bookTitle={book.title}
         currentPage={currentPage}
-        totalPages={book.totalPages}
+        totalPages={effectiveTotalPages}
         scale={scale}
         rotation={rotation}
         viewMode={viewMode}
@@ -912,20 +736,23 @@ export function PDFReader({
         onToggleBookmark={handleToggleBookmark}
         onToggleOfflineSave={handleToggleOfflineSave}
         onToggleSelectionMode={handleToggleSelectionMode}
-        onOpenScreenshotModal={handleOpenScreenshotModal}
         onOpenSearch={() => onOpenSearch(book.id, book.category)}
         onBackToLibrary={onBackToLibrary}
         onEditBook={onEditBook ? () => onEditBook(book) : undefined}
       />
 
-      {/* Table of Contents & Bookmarks Drawer */}
+      {/* Table of Contents, Bookmarks & Highlights Drawer */}
       <TOCDrawer
         isOpen={isTOCSidebarOpen}
         onClose={() => setIsTOCSidebarOpen(false)}
         toc={book.toc || []}
         bookmarks={bookmarks}
+        highlights={userHighlights}
         currentPage={currentPage}
         onSelectPage={(p) => scrollToPage(p, viewMode !== 'single')}
+        onRemoveBookmark={handleRemoveBookmark}
+        onRemoveHighlight={handleRemoveHighlight}
+        onCopyHighlights={(msg) => setToast({ message: msg, type: 'success' })}
       />
 
       {/* Main Viewport (Reader Desk Canvas) */}
@@ -947,7 +774,7 @@ export function PDFReader({
               Opening Linearized PDF Stream (Page {currentPage} first)...
             </p>
             <p className="text-xs text-dim">
-              Fetching initial 128 KB header — skipping remaining pages until needed
+              Fetching initial 256 KB header — skipping remaining pages until needed
             </p>
           </div>
         ) : error ? (
@@ -955,12 +782,23 @@ export function PDFReader({
             <AlertCircle className="w-12 h-12 text-rose-500" />
             <h3 className="text-base font-semibold text-main">Failed to Load PDF</h3>
             <p className="text-xs text-muted leading-relaxed">{error}</p>
-            <button
-              onClick={onBackToLibrary}
-              className="mt-2 px-4 py-2 rounded-xl bg-surface-elevated hover:bg-surface border border-subtle text-main text-xs font-semibold transition-colors"
-            >
-              Back to Library
-            </button>
+            <div className="flex items-center gap-2 mt-2">
+              <button
+                type="button"
+                onClick={retryLoadPdf}
+                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
+              <button
+                type="button"
+                onClick={onBackToLibrary}
+                className="px-4 py-2 rounded-xl bg-surface-elevated hover:bg-surface border border-subtle text-main text-xs font-semibold transition-colors"
+              >
+                Back to Library
+              </button>
+            </div>
           </div>
         ) : pdfDoc && viewMode === 'single' ? (
           /* Single-Page Offline-Style Reader Mode (with silent next/prev page prefetch!) */
@@ -968,9 +806,11 @@ export function PDFReader({
             <div className="relative flex items-center justify-center w-full">
               {currentPage > 1 && (
                 <button
+                  type="button"
                   onClick={() => scrollToPage(currentPage - 1, false)}
                   className="flex fixed left-3 bottom-5 md:bottom-auto md:left-5 md:top-1/2 md:-translate-y-1/2 z-20 p-2.5 md:p-3 rounded-2xl glass-panel border border-subtle hover:border-sky-500/40 text-muted hover:text-sky-500 shadow-xl transition-all active:scale-95"
                   title="Previous Page (←)"
+                  aria-label="Previous Page"
                 >
                   <ChevronLeft className="w-5 h-5 md:w-6 md:h-6" />
                 </button>
@@ -987,23 +827,25 @@ export function PDFReader({
                 estimatedWidth={estimatedWidth}
                 estimatedHeight={estimatedHeight}
                 highlightBboxes={
-                  highlightTarget?.page === currentPage ? highlightTarget.bboxes : []
+                  highlightTarget?.page === currentPage ? highlightTarget.bboxes : EMPTY_BBOXES
                 }
                 userHighlights={pageHighlights.get(currentPage) || EMPTY_HIGHLIGHTS}
                 isActivePage={true}
                 isSelectionMode={isSelectionMode}
-                isSelected={selectedPages.includes(currentPage)}
+                isSelected={selectedPagesSet.has(currentPage)}
                 onToggleSelect={handleToggleSelectPage}
                 onPageMeasured={handlePageMeasured}
                 onPageRendered={handlePageRendered}
                 onRemoveHighlight={handleRemoveHighlight}
               />
 
-              {currentPage < book.totalPages && (
+              {currentPage < effectiveTotalPages && (
                 <button
+                  type="button"
                   onClick={() => scrollToPage(currentPage + 1, false)}
                   className="flex fixed right-3 bottom-5 md:bottom-auto md:right-5 md:top-1/2 md:-translate-y-1/2 z-20 p-2.5 md:p-3 rounded-2xl glass-panel border border-subtle hover:border-sky-500/40 text-muted hover:text-sky-500 shadow-xl transition-all active:scale-95"
                   title="Next Page (→)"
+                  aria-label="Next Page"
                 >
                   <ChevronRight className="w-5 h-5 md:w-6 md:h-6" />
                 </button>
@@ -1013,7 +855,7 @@ export function PDFReader({
             {/* Silent hidden prefetch of next & previous page so turning pages is 0ms */}
             <div className="sr-only pointer-events-none h-0 overflow-hidden" aria-hidden="true">
               {[currentPage + 1, currentPage - 1]
-                .filter((p) => p >= 1 && p <= book.totalPages)
+                .filter((p) => p >= 1 && p <= effectiveTotalPages)
                 .map((prefetchPage) => (
                   <PDFPage
                     key={`prefetch-${prefetchPage}`}
@@ -1025,6 +867,8 @@ export function PDFReader({
                     shouldRender={true}
                     estimatedWidth={estimatedWidth}
                     estimatedHeight={estimatedHeight}
+                    highlightBboxes={EMPTY_BBOXES}
+                    userHighlights={EMPTY_HIGHLIGHTS}
                     isActivePage={false}
                     onPageRendered={handlePageRendered}
                     onRemoveHighlight={handleRemoveHighlight}
@@ -1036,16 +880,18 @@ export function PDFReader({
           /* Edge-Style Two-Page Spread Mode */
           (() => {
             const leftPage = currentPage % 2 === 1 ? currentPage : currentPage - 1;
-            const rightPage = leftPage + 1 <= book.totalPages ? leftPage + 1 : null;
+            const rightPage = leftPage + 1 <= effectiveTotalPages ? leftPage + 1 : null;
 
             return (
               <div className="w-fit min-w-full mx-auto flex flex-col items-center gap-4">
                 <div className="relative flex flex-col md:flex-row items-center md:items-start justify-center gap-6 w-full">
                   {leftPage > 1 && (
                     <button
+                      type="button"
                       onClick={() => scrollToPage(Math.max(1, leftPage - 2), false)}
                       className="flex fixed left-3 bottom-5 md:bottom-auto md:left-5 md:top-1/2 md:-translate-y-1/2 z-20 p-2.5 md:p-3 rounded-2xl glass-panel border border-subtle hover:border-sky-500/40 text-muted hover:text-sky-500 shadow-xl transition-all active:scale-95"
                       title="Previous Spread (←)"
+                      aria-label="Previous Spread"
                     >
                       <ChevronLeft className="w-5 h-5 md:w-6 md:h-6" />
                     </button>
@@ -1063,12 +909,12 @@ export function PDFReader({
                     estimatedWidth={estimatedWidth}
                     estimatedHeight={estimatedHeight}
                     highlightBboxes={
-                      highlightTarget?.page === leftPage ? highlightTarget.bboxes : []
+                      highlightTarget?.page === leftPage ? highlightTarget.bboxes : EMPTY_BBOXES
                     }
                     userHighlights={pageHighlights.get(leftPage) || EMPTY_HIGHLIGHTS}
                     isActivePage={currentPage === leftPage}
                     isSelectionMode={isSelectionMode}
-                    isSelected={selectedPages.includes(leftPage)}
+                    isSelected={selectedPagesSet.has(leftPage)}
                     onToggleSelect={handleToggleSelectPage}
                     onPageMeasured={handlePageMeasured}
                     onPageRendered={handlePageRendered}
@@ -1088,12 +934,12 @@ export function PDFReader({
                       estimatedWidth={estimatedWidth}
                       estimatedHeight={estimatedHeight}
                       highlightBboxes={
-                        highlightTarget?.page === rightPage ? highlightTarget.bboxes : []
+                        highlightTarget?.page === rightPage ? highlightTarget.bboxes : EMPTY_BBOXES
                       }
                       userHighlights={pageHighlights.get(rightPage) || EMPTY_HIGHLIGHTS}
                       isActivePage={currentPage === rightPage}
                       isSelectionMode={isSelectionMode}
-                      isSelected={selectedPages.includes(rightPage)}
+                      isSelected={selectedPagesSet.has(rightPage)}
                       onToggleSelect={handleToggleSelectPage}
                       onPageMeasured={handlePageMeasured}
                       onPageRendered={handlePageRendered}
@@ -1101,11 +947,15 @@ export function PDFReader({
                     />
                   )}
 
-                  {rightPage && rightPage < book.totalPages && (
+                  {rightPage && rightPage < effectiveTotalPages && (
                     <button
-                      onClick={() => scrollToPage(Math.min(book.totalPages, leftPage + 2), false)}
+                      type="button"
+                      onClick={() =>
+                        scrollToPage(Math.min(effectiveTotalPages, leftPage + 2), false)
+                      }
                       className="flex fixed right-3 bottom-5 md:bottom-auto md:right-5 md:top-1/2 md:-translate-y-1/2 z-20 p-2.5 md:p-3 rounded-2xl glass-panel border border-subtle hover:border-sky-500/40 text-muted hover:text-sky-500 shadow-xl transition-all active:scale-95"
                       title="Next Spread (→)"
+                      aria-label="Next Spread"
                     >
                       <ChevronRight className="w-5 h-5 md:w-6 md:h-6" />
                     </button>
@@ -1115,7 +965,9 @@ export function PDFReader({
                 {/* Prefetch adjacent spread pages */}
                 <div className="sr-only pointer-events-none h-0 overflow-hidden" aria-hidden="true">
                   {[leftPage - 2, leftPage - 1, leftPage + 2, leftPage + 3]
-                    .filter((p) => p >= 1 && p <= book.totalPages && p !== leftPage && p !== rightPage)
+                    .filter(
+                      (p) => p >= 1 && p <= effectiveTotalPages && p !== leftPage && p !== rightPage
+                    )
                     .map((prefetchPage) => (
                       <PDFPage
                         key={`prefetch-${prefetchPage}`}
@@ -1127,6 +979,8 @@ export function PDFReader({
                         shouldRender={true}
                         estimatedWidth={estimatedWidth}
                         estimatedHeight={estimatedHeight}
+                        highlightBboxes={EMPTY_BBOXES}
+                        userHighlights={EMPTY_HIGHLIGHTS}
                         isActivePage={false}
                         onPageRendered={handlePageRendered}
                         onRemoveHighlight={handleRemoveHighlight}
@@ -1139,12 +993,11 @@ export function PDFReader({
         ) : pdfDoc ? (
           /* Continuous Windowed Virtualized Mode (Loads currentPage FIRST, then ±2..3 neighbors) */
           <div className="w-fit min-w-full mx-auto space-y-6">
-            {Array.from({ length: book.totalPages }).map((_, index) => {
+            {Array.from({ length: effectiveTotalPages }).map((_, index) => {
               const pageNum = index + 1;
               const isHighlightTarget = highlightTarget?.page === pageNum;
-              const isSelected = selectedPages.includes(pageNum);
+              const isSelected = selectedPagesSet.has(pageNum);
               const distance = Math.abs(pageNum - currentPage);
-              // Render ONLY active window [currentPage - 2, currentPage + 3] or active highlight!
               const shouldRender =
                 (pageNum >= currentPage - 2 && pageNum <= currentPage + 3) ||
                 isHighlightTarget;
@@ -1160,7 +1013,7 @@ export function PDFReader({
                   shouldRender={shouldRender}
                   estimatedWidth={estimatedWidth}
                   estimatedHeight={estimatedHeight}
-                  highlightBboxes={isHighlightTarget ? highlightTarget.bboxes : []}
+                  highlightBboxes={isHighlightTarget ? highlightTarget.bboxes : EMPTY_BBOXES}
                   userHighlights={pageHighlights.get(pageNum) || EMPTY_HIGHLIGHTS}
                   isActivePage={currentPage === pageNum}
                   isSelectionMode={isSelectionMode}
@@ -1185,9 +1038,9 @@ export function PDFReader({
           position={selectionDock.position}
           rects={selectionDock.rects}
           hasExistingHighlight={hasExistingHighlight}
-          onClose={() => setSelectionDock(null)}
-          onSearchInBook={(_query) => {
-            onOpenSearch(book.id, book.category);
+          onClose={clearSelectionDock}
+          onSearchInBook={(selectedQuery) => {
+            onOpenSearch(book.id, book.category, selectedQuery);
           }}
           onHighlightAdded={handleHighlightAdded}
           onRemoveHighlight={() => {
@@ -1201,7 +1054,7 @@ export function PDFReader({
         <PageSelectionDock
           selectedPages={selectedPages}
           currentPage={currentPage}
-          totalPages={book.totalPages}
+          totalPages={effectiveTotalPages}
           isCapturing={isQuickCapturing}
           onToggleCurrentPage={handleToggleCurrentPage}
           onSelectAll={handleSelectAllPages}
@@ -1219,7 +1072,7 @@ export function PDFReader({
         pdfDoc={pdfDoc}
         bookTitle={book.title}
         currentPage={currentPage}
-        totalPages={book.totalPages}
+        totalPages={effectiveTotalPages}
         initialSelectedPages={selectedPages}
         currentReaderTheme={currentTheme}
         rotation={rotation}

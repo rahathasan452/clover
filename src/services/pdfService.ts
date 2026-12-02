@@ -5,6 +5,7 @@ import {
   setCachedRangeChunk,
   getCachedFileLength,
   setCachedFileLength,
+  clearBookRangeCache,
 } from './pdfCacheService';
 import { resolveLocalPath, resolveAssetUrl, getAuthHeaders } from './hfStorage';
 
@@ -27,8 +28,26 @@ const CMAP_CONFIG = {
 };
 
 // In-memory cache for direct Cloudflare/LFS CDN URLs (bypasses Hugging Face HTTP 302 redirects)
-const cdnUrlCache = new Map<string, string>();
+// Cached with a TTL because HF signed LFS URLs expire over long sessions
+const CDN_URL_TTL_MS = 30 * 60 * 1000;
+const cdnUrlCache = new Map<string, { url: string; resolvedAt: number }>();
 const prewarmedSet = new Set<string>();
+
+function getValidCdnUrl(originalUrl: string): string {
+  const entry = cdnUrlCache.get(originalUrl);
+  if (!entry) return originalUrl;
+  if (Date.now() - entry.resolvedAt > CDN_URL_TTL_MS) {
+    cdnUrlCache.delete(originalUrl);
+    return originalUrl;
+  }
+  return entry.url;
+}
+
+function setValidCdnUrl(originalUrl: string, resolvedUrl: string): void {
+  if (resolvedUrl && resolvedUrl.startsWith('http')) {
+    cdnUrlCache.set(originalUrl, { url: resolvedUrl, resolvedAt: Date.now() });
+  }
+}
 
 export interface StreamStats {
   mode: 'offline-full' | 'range-stream' | 'direct-memory';
@@ -40,6 +59,7 @@ export interface StreamStats {
 }
 
 class CachedRangeTransport extends pdfjsLib.PDFDataRangeTransport {
+  private originalUrl: string;
   private url: string;
   private bookId: string;
   private headers: Record<string, string>;
@@ -52,6 +72,7 @@ class CachedRangeTransport extends pdfjsLib.PDFDataRangeTransport {
   constructor(
     length: number,
     initialData: Uint8Array,
+    originalUrl: string,
     url: string,
     bookId: string,
     headers: Record<string, string>,
@@ -61,6 +82,7 @@ class CachedRangeTransport extends pdfjsLib.PDFDataRangeTransport {
   ) {
     // Pass a sliced copy to super because PDF.js transfers ownership to its Worker
     super(length, initialData.slice());
+    this.originalUrl = originalUrl;
     this.url = url;
     this.bookId = bookId;
     this.headers = headers;
@@ -149,8 +171,20 @@ class CachedRangeTransport extends pdfjsLib.PDFDataRangeTransport {
           signal: this.abortController.signal,
         });
 
+        // If a cached signed CDN URL expired (401/403), revert to originalUrl so HF re-issues a fresh 302 redirect
+        if ((res.status === 401 || res.status === 403) && this.url !== this.originalUrl) {
+          cdnUrlCache.delete(this.originalUrl);
+          this.url = this.originalUrl;
+          continue;
+        }
+
         if (!res.ok && res.status !== 206) {
           throw new Error(`Range request failed: HTTP ${res.status}`);
+        }
+
+        if (res.url && res.url !== this.url && res.url.startsWith('http')) {
+          this.url = res.url;
+          setValidCdnUrl(this.originalUrl, res.url);
         }
 
         status = res.status;
@@ -267,43 +301,60 @@ export async function loadPDFDocument(
   if (bookId) {
     const cachedTotal = await getCachedFileLength(bookId);
     if (cachedTotal && cachedTotal > 0) {
-      const initialEnd = Math.min(RANGE_CHUNK_SIZE, cachedTotal);
-      const cachedInitial = await getCachedRangeChunk(bookId, 0, initialEnd);
-      if (cachedInitial && cachedInitial.byteLength === initialEnd) {
-        const isLin = detectLinearizedHeader(cachedInitial);
-        const transportUrl = cdnUrlCache.get(url) || url;
-        const transport = new CachedRangeTransport(
-          cachedTotal,
-          cachedInitial,
-          transportUrl,
-          bookId,
-          headers,
-          true,
-          isLin,
-          opts.onStreamStats
-        );
-        transport.transportReady();
-        return pdfjsLib.getDocument({
-          range: transport,
-          length: cachedTotal,
-          rangeChunkSize: RANGE_CHUNK_SIZE,
-          disableAutoFetch: true,
-          disableStream: true,
-          ...CMAP_CONFIG,
-        }).promise;
+      if (opts.knownFileSize && opts.knownFileSize > 0 && cachedTotal !== opts.knownFileSize) {
+        // File size changed (e.g. re-uploaded / re-linearized PDF) -> purge stale cached chunks
+        await clearBookRangeCache(bookId);
+      } else {
+        const initialEnd = Math.min(RANGE_CHUNK_SIZE, cachedTotal);
+        const cachedInitial = await getCachedRangeChunk(bookId, 0, initialEnd);
+        if (cachedInitial && cachedInitial.byteLength === initialEnd) {
+          const isLin = detectLinearizedHeader(cachedInitial);
+          const transportUrl = getValidCdnUrl(url);
+          const transport = new CachedRangeTransport(
+            cachedTotal,
+            cachedInitial,
+            url,
+            transportUrl,
+            bookId,
+            headers,
+            true,
+            isLin,
+            opts.onStreamStats
+          );
+          transport.transportReady();
+          return pdfjsLib.getDocument({
+            range: transport,
+            length: cachedTotal,
+            rangeChunkSize: RANGE_CHUNK_SIZE,
+            disableAutoFetch: true,
+            disableStream: true,
+            ...CMAP_CONFIG,
+          }).promise;
+        }
       }
     }
   }
 
   // 3. Probe ONLY the first 256 KB via HTTP Range (fetches Linearized header + Page 1!)
   // If we already cached the resolved direct Cloudflare CDN URL, use it directly to bypass 302
-  const requestUrl = cdnUrlCache.get(url) || url;
-  const probeRes = await fetch(requestUrl, {
+  let requestUrl = getValidCdnUrl(url);
+  let probeRes = await fetch(requestUrl, {
     headers: {
       ...headers,
       Range: `bytes=0-${RANGE_CHUNK_SIZE - 1}`,
     },
   });
+
+  if ((probeRes.status === 401 || probeRes.status === 403) && requestUrl !== url) {
+    cdnUrlCache.delete(url);
+    requestUrl = url;
+    probeRes = await fetch(requestUrl, {
+      headers: {
+        ...headers,
+        Range: `bytes=0-${RANGE_CHUNK_SIZE - 1}`,
+      },
+    });
+  }
 
   if (!probeRes.ok && probeRes.status !== 206) {
     throw new Error(`Failed to fetch PDF (${probeRes.status} ${probeRes.statusText})`);
@@ -325,13 +376,14 @@ export async function loadPDFDocument(
     // Capture direct Cloudflare/LFS CDN URL to bypass Hugging Face HTTP 302 redirects on all subsequent chunks!
     const directCdnUrl = probeRes.url || requestUrl;
     if (directCdnUrl && directCdnUrl.startsWith('http')) {
-      cdnUrlCache.set(url, directCdnUrl);
+      setValidCdnUrl(url, directCdnUrl);
     }
 
     const isLin = detectLinearizedHeader(initialBytes);
     const transport = new CachedRangeTransport(
       totalLength,
       initialBytes,
+      url,
       directCdnUrl,
       bookId,
       headers,
@@ -392,7 +444,7 @@ export async function prewarmBook(bookId: string, pdfUrlRelative?: string): Prom
     const cleanPath = (pdfUrlRelative || `data/pdfs/${bookId}.pdf`).replace(/^\//, '');
     const url = resolveAssetUrl(cleanPath);
     const headers = getAuthHeaders();
-    const requestUrl = cdnUrlCache.get(url) || url;
+    const requestUrl = getValidCdnUrl(url);
 
     const res = await fetch(requestUrl, {
       headers: {
@@ -411,7 +463,7 @@ export async function prewarmBook(bookId: string, pdfUrlRelative?: string): Prom
         await setCachedRangeChunk(bookId, 0, initialBytes.byteLength, initialBytes);
       }
       if (res.url && res.url.startsWith('http')) {
-        cdnUrlCache.set(url, res.url);
+        setValidCdnUrl(url, res.url);
       }
     }
   } catch {
@@ -523,6 +575,7 @@ export class PageRenderScheduler {
   private activePage = 1;
   private activePageRendered = false;
   private queue: QueuedRenderJob[] = [];
+  private runningJobs = new Set<QueuedRenderJob>();
   private runningCount = 0;
 
   setActivePage(page: number, alreadyRendered: boolean = false) {
@@ -557,7 +610,7 @@ export class PageRenderScheduler {
     scale: number,
     rotation: number = 0
   ): CancelableRenderTask {
-    // Cancel any existing pending job for this exact pageNumber
+    // Cancel any existing pending or running job for this exact pageNumber
     for (const existing of this.queue) {
       if (existing.pageNumber === pageNumber) {
         existing.cancelled = true;
@@ -565,6 +618,13 @@ export class PageRenderScheduler {
       }
     }
     this.queue = this.queue.filter((j) => !j.cancelled);
+
+    for (const running of this.runningJobs) {
+      if (running.pageNumber === pageNumber) {
+        running.cancelled = true;
+        running.runningTask?.cancel();
+      }
+    }
 
     let jobRef: QueuedRenderJob | null = null;
 
@@ -619,6 +679,7 @@ export class PageRenderScheduler {
       if (nextJob.cancelled) continue;
 
       this.runningCount++;
+      this.runningJobs.add(nextJob);
       const task = nextJob.start();
       nextJob.runningTask = task;
 
@@ -633,6 +694,7 @@ export class PageRenderScheduler {
           nextJob.reject(err);
         })
         .finally(() => {
+          this.runningJobs.delete(nextJob);
           this.runningCount = Math.max(0, this.runningCount - 1);
           this.pump();
         });
@@ -643,7 +705,13 @@ export class PageRenderScheduler {
     for (const j of this.queue) {
       j.cancelled = true;
       j.runningTask?.cancel();
+      j.reject(new Error('RenderingCancelledException'));
     }
     this.queue = [];
+    for (const r of this.runningJobs) {
+      r.cancelled = true;
+      r.runningTask?.cancel();
+    }
+    this.runningJobs.clear();
   }
 }

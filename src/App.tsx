@@ -26,12 +26,19 @@ export function App() {
   const [isSearchModalOpen, setIsSearchModalOpen] = useState(false);
   const [searchBookFilter, setSearchBookFilter] = useState<string | undefined>(undefined);
   const [searchCategoryFilter, setSearchCategoryFilter] = useState<string | undefined>(undefined);
+  const [searchInitialQuery, setSearchInitialQuery] = useState<string | undefined>(undefined);
   const [isHFModalOpen, setIsHFModalOpen] = useState(false);
   const [isStudioModalOpen, setIsStudioModalOpen] = useState(false);
   const [editingBook, setEditingBook] = useState<Book | null>(null);
 
   // Library & Multi-Book Hybrid Search Hooks
-  const { books, isLoading: isLibraryLoading, refresh: refreshLibrary, updateBook } = useLibrary();
+  const {
+    books,
+    isLoading: isLibraryLoading,
+    error: libraryError,
+    refresh: refreshLibrary,
+    updateBook,
+  } = useLibrary();
 
   const buildBookRouteUrl = useCallback((bookId: string, page: number = 1) => {
     const url = new URL(window.location.href);
@@ -84,6 +91,22 @@ export function App() {
     return () => window.removeEventListener('popstate', syncFromLocation);
   }, [books]);
 
+  // Keep activeBook synced if catalog refreshes with updated metadata
+  useEffect(() => {
+    if (!activeBook) return;
+    const fresh = books.find((b) => b.id === activeBook.id);
+    if (
+      fresh &&
+      (fresh.title !== activeBook.title ||
+        fresh.author !== activeBook.author ||
+        fresh.category !== activeBook.category ||
+        fresh.description !== activeBook.description ||
+        JSON.stringify(fresh.tags || []) !== JSON.stringify(activeBook.tags || []))
+    ) {
+      setActiveBook(fresh);
+    }
+  }, [books, activeBook]);
+
   // Keep document.title synchronized with active book vs library
   useEffect(() => {
     if (!activeBook) {
@@ -123,16 +146,15 @@ export function App() {
       }
     ) => {
       const res = await updateBook(bookId, updates);
-      if (activeBook && activeBook.id === bookId) {
-        setActiveBook((prev) => (prev ? { ...prev, ...updates } : prev));
-      }
+      setActiveBook((prev) => (prev && prev.id === bookId ? { ...prev, ...updates } : prev));
       return res;
     },
-    [updateBook, activeBook]
+    [updateBook]
   );
   const {
     search,
     warmupVectorModel,
+    reloadIndex,
     groupedResults,
     totalMatches,
     activeQuery,
@@ -161,6 +183,7 @@ export function App() {
         e.preventDefault();
         setSearchBookFilter(undefined);
         setSearchCategoryFilter(undefined);
+        setSearchInitialQuery(undefined);
         setIsSearchModalOpen((prev) => !prev);
       }
     };
@@ -168,79 +191,86 @@ export function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const handleOpenSearch = useCallback((bookIdFilter?: string, categoryFilter?: string) => {
-    setSearchBookFilter(bookIdFilter);
-    setSearchCategoryFilter(categoryFilter);
-    setIsSearchModalOpen(true);
-  }, []);
+  const handleOpenSearch = useCallback(
+    (bookIdFilter?: string, categoryFilter?: string, initialQuery?: string) => {
+      setSearchBookFilter(bookIdFilter);
+      setSearchCategoryFilter(categoryFilter);
+      setSearchInitialQuery(initialQuery);
+      setIsSearchModalOpen(true);
+    },
+    []
+  );
 
   // Lazily refine paragraph highlight into exact word-level [x0, y0, x1, y1] highlights for that 1 book
-  const refineWordHighlightsForHit = useCallback(async (book: Book, hit: SearchHit) => {
-    const terms = (hit.matchedWords || [])
-      .map((w) => w.toLowerCase().replace(/[^a-z0-9]/g, ''))
-      .filter((w) => w.length >= 2);
-    if (terms.length === 0) return;
+  const refineWordHighlightsForHit = useCallback(
+    async (book: Book, hit: SearchHit, hitId: number) => {
+      const terms = (hit.matchedWords || [])
+        .map((w) => w.toLowerCase().replace(/[^a-z0-9]/g, ''))
+        .filter((w) => w.length >= 2);
+      if (terms.length === 0) return;
 
-    try {
-      const cacheKey = `layout_${book.id}`;
-      let layout: BookLayout | undefined = await getIDB(cacheKey);
-      if (!layout) {
-        const cleanPath = (book.layoutUrl || `data/layouts/${book.id}.json`).replace(/^\//, '');
-        let res = await fetch(resolveAssetUrl(cleanPath), { headers: getAuthHeaders() });
-        if (!res.ok) {
-          res = await fetch(resolveLocalPath(cleanPath));
+      try {
+        const cacheKey = `layout_${book.id}`;
+        let layout: BookLayout | undefined = await getIDB(cacheKey);
+        if (!layout) {
+          const cleanPath = (book.layoutUrl || `data/layouts/${book.id}.json`).replace(/^\//, '');
+          let res = await fetch(resolveAssetUrl(cleanPath), { headers: getAuthHeaders() });
+          if (!res.ok) {
+            res = await fetch(resolveLocalPath(cleanPath));
+          }
+          if (res.ok) {
+            layout = await res.json();
+            await setIDB(cacheKey, layout);
+          }
         }
-        if (res.ok) {
-          layout = await res.json();
-          await setIDB(cacheKey, layout);
-        }
-      }
 
-      const pageObj = layout?.pages?.find((p) => p.page === hit.page);
-      if (!pageObj?.blocks) return;
+        const pageObj = layout?.pages?.find((p) => p.page === hit.page);
+        if (!pageObj?.blocks) return;
 
-      // Restrict word highlights to the passage region if a passage bbox exists
-      const passageBox = hit.bboxes?.[0];
-      const wordBoxes: BBox[] = [];
+        // Restrict word highlights to the passage region if a passage bbox exists
+        const passageBox = hit.bboxes?.[0];
+        const wordBoxes: BBox[] = [];
 
-      for (const blk of pageObj.blocks) {
-        for (const w of blk.words || []) {
-          if (!w.w || !w.b) continue;
-          if (passageBox) {
-            const cy = (w.b[1] + w.b[3]) / 2;
-            if (cy < passageBox[1] - 0.03 || cy > passageBox[3] + 0.03) {
-              continue;
+        for (const blk of pageObj.blocks) {
+          for (const w of blk.words || []) {
+            if (!w.w || !w.b) continue;
+            if (passageBox) {
+              const cy = (w.b[1] + w.b[3]) / 2;
+              if (cy < passageBox[1] - 0.03 || cy > passageBox[3] + 0.03) {
+                continue;
+              }
+            }
+            const cw = w.w.toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (!cw) continue;
+            if (
+              terms.some(
+                (q) =>
+                  cw === q ||
+                  (q.length >= 4 && cw.startsWith(q)) ||
+                  (cw.length >= 4 && q.startsWith(cw))
+              )
+            ) {
+              wordBoxes.push(w.b);
             }
           }
-          const cw = w.w.toLowerCase().replace(/[^a-z0-9]/g, '');
-          if (!cw) continue;
-          if (
-            terms.some(
-              (q) =>
-                cw === q ||
-                (q.length >= 4 && cw.startsWith(q)) ||
-                (cw.length >= 4 && q.startsWith(cw))
-            )
-          ) {
-            wordBoxes.push(w.b);
-          }
         }
-      }
 
-      if (wordBoxes.length > 0) {
-        setHighlightTarget((prev) =>
-          prev && prev.page === hit.page
-            ? {
-                ...prev,
-                bboxes: wordBoxes,
-              }
-            : prev
-        );
+        if (wordBoxes.length > 0) {
+          setHighlightTarget((prev) =>
+            prev && prev.hitId === hitId && prev.page === hit.page
+              ? {
+                  ...prev,
+                  bboxes: wordBoxes,
+                }
+              : prev
+          );
+        }
+      } catch {
+        // Passage-level highlight box is already active
       }
-    } catch {
-      // Passage-level highlight box is already active
-    }
-  }, []);
+    },
+    []
+  );
 
   // When a search hit is selected across ANY book
   const handleSelectSearchHit = useCallback(
@@ -256,18 +286,19 @@ export function App() {
         window.history.pushState({ bookId: targetBook.id, page: hit.page }, '', targetUrl);
       }
 
+      const hitId = Date.now();
       setActiveBook(targetBook);
       setActiveInitialPage(hit.page);
       setHighlightTarget({
         page: hit.page,
         bboxes: hit.bboxes,
         searchQuery: hit.matchedWords.join(' '),
-        hitId: Date.now(),
+        hitId,
       });
       setIsSearchModalOpen(false);
 
       if (hit.bboxes.length <= 1) {
-        void refineWordHighlightsForHit(targetBook, hit);
+        void refineWordHighlightsForHit(targetBook, hit, hitId);
       }
     },
     [books, refineWordHighlightsForHit, buildBookRouteUrl]
@@ -304,6 +335,9 @@ export function App() {
     [activeBook, buildBookRouteUrl]
   );
 
+  const hasOpenModal =
+    isSearchModalOpen || isHFModalOpen || isStudioModalOpen || Boolean(editingBook);
+
   return (
     <div className="min-h-screen flex flex-col bg-primary text-main transition-colors">
       {/* Global Navbar (Only in Bookshelf view) */}
@@ -314,9 +348,7 @@ export function App() {
           onOpenSearch={() => handleOpenSearch()}
           onOpenHFModal={() => setIsHFModalOpen(true)}
           onOpenStudio={() => setIsStudioModalOpen(true)}
-          onBackToLibrary={handleBackToLibrary}
           totalBooks={books.length}
-          totalIndexed={totalRecords}
         />
       )}
 
@@ -328,6 +360,7 @@ export function App() {
           initialPage={activeInitialPage}
           highlightTarget={highlightTarget}
           currentTheme={currentTheme}
+          disableShortcuts={hasOpenModal}
           onThemeChange={handleThemeChange}
           onOpenSearch={handleOpenSearch}
           onBackToLibrary={handleBackToLibrary}
@@ -338,6 +371,8 @@ export function App() {
         <Bookshelf
           books={books}
           isLoading={isLibraryLoading}
+          error={libraryError}
+          onRetry={refreshLibrary}
           onSelectBook={handleSelectBook}
           onOpenSearch={handleOpenSearch}
           onEditBook={(b) => setEditingBook(b)}
@@ -361,13 +396,17 @@ export function App() {
         onSelectHit={handleSelectSearchHit}
         initialBookFilter={searchBookFilter}
         initialCategoryFilter={searchCategoryFilter}
+        initialQuery={searchInitialQuery}
       />
 
       {/* 1-Click Book Ingestion, Auto-Tagging, Linearization & Vectorization Studio */}
       <IngestStudioModal
         isOpen={isStudioModalOpen}
         onClose={() => setIsStudioModalOpen(false)}
-        onBooksUpdated={refreshLibrary}
+        onBooksUpdated={() => {
+          void refreshLibrary();
+          reloadIndex();
+        }}
         books={books}
       />
 
@@ -375,7 +414,10 @@ export function App() {
       <HFConfigModal
         isOpen={isHFModalOpen}
         onClose={() => setIsHFModalOpen(false)}
-        onRefreshCatalog={refreshLibrary}
+        onRefreshCatalog={() => {
+          void refreshLibrary();
+          reloadIndex();
+        }}
       />
 
       {/* Edit Book Details Modal */}
