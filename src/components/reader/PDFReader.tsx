@@ -16,6 +16,8 @@ import {
   removeBookmark,
   getSavedViewMode,
   saveViewMode,
+  getSavedBookZoom,
+  saveBookZoom,
 } from '../../services/storageService';
 import {
   renderMultiPageScreenshot,
@@ -70,7 +72,7 @@ export function PDFReader({
   const [currentPage, setCurrentPage] = useState<number>(
     highlightTarget?.page || initialPage || 1
   );
-  const [scale, setScale] = useState<number>(1.25);
+  const [scale, setScale] = useState<number>(() => getSavedBookZoom(book.id) ?? 1.25);
   const [rotation, setRotation] = useState<number>(0);
   const [viewMode, setViewMode] = useState<ViewMode>(() => getSavedViewMode());
   const [isTOCSidebarOpen, setIsTOCSidebarOpen] = useState(false);
@@ -101,20 +103,36 @@ export function PDFReader({
   const renderedPagesSetRef = useRef<Set<number>>(new Set());
   const currentPageRef = useRef<number>(currentPage);
   currentPageRef.current = currentPage;
+  const scaleRef = useRef<number>(scale);
+  scaleRef.current = scale;
 
   const hasMeasuredBookRef = useRef(false);
   useEffect(() => {
     hasMeasuredBookRef.current = false;
   }, [book.id]);
 
+  const handleZoomChange = useCallback(
+    (nextScale: number) => {
+      const clamped = Math.max(0.35, Math.min(3.0, Number(nextScale.toFixed(2))));
+      setScale(clamped);
+      saveBookZoom(book.id, clamped);
+    },
+    [book.id]
+  );
+
   const handleInitialMeasure = useCallback((wPt: number, hPt: number) => {
     hasMeasuredBookRef.current = true;
     setBasePagePt({ w: wPt, h: hPt });
   }, []);
 
-  const handleMobileAutoFit = useCallback((mobileScale: number) => {
-    setScale(mobileScale);
-  }, []);
+  const handleMobileAutoFit = useCallback(
+    (mobileScale: number) => {
+      if (getSavedBookZoom(book.id) === null) {
+        setScale(mobileScale);
+      }
+    },
+    [book.id]
+  );
 
   // Load & manage PDFDocumentProxy lifecycle (destroys cleanly on unmount or book switch)
   const {
@@ -542,10 +560,10 @@ export function PDFReader({
       const pad = window.innerWidth < 768 ? 16 : 48;
       const containerWidth = Math.max(240, containerRef.current.clientWidth - pad);
       const divisor = viewMode === 'dual' ? pageWidth * 2 + 16 : pageWidth;
-      const targetScale = Math.max(0.3, Math.min(2.5, containerWidth / divisor));
-      setScale(parseFloat(targetScale.toFixed(2)));
+      const targetScale = Math.max(0.35, Math.min(2.5, containerWidth / divisor));
+      handleZoomChange(targetScale);
     }
-  }, [rotation, basePagePt.h, basePagePt.w, viewMode]);
+  }, [rotation, basePagePt.h, basePagePt.w, viewMode, handleZoomChange]);
 
   // Rotate PDF by 90 degrees clockwise (0 -> 90 -> 180 -> 270)
   const handleRotate = useCallback(() => {
@@ -645,7 +663,7 @@ export function PDFReader({
     isSelectionMode,
     isTOCSidebarOpen,
     onScrollToPage: scrollToPage,
-    onZoomChange: setScale,
+    onZoomChange: handleZoomChange,
     onFitWidth: handleFitWidth,
     onRotate: handleRotate,
     onToggleTOC: () => setIsTOCSidebarOpen((prev) => !prev),
@@ -660,9 +678,61 @@ export function PDFReader({
   });
 
   const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const pinchStartRef = useRef<{ dist: number; scale: number } | null>(null);
+
+  // Ctrl+Wheel / Trackpad Pinch & 2-finger Touch Pinch zoom on reader canvas
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const handleNativeWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const step = e.deltaY < 0 ? 0.1 : -0.1;
+      setScale((prev) => {
+        const next = Math.max(0.35, Math.min(3.0, Number((prev + step).toFixed(2))));
+        saveBookZoom(book.id, next);
+        return next;
+      });
+    };
+
+    const handleNativeTouchMove = (e: TouchEvent) => {
+      if (!pinchStartRef.current || e.touches.length !== 2) return;
+      e.preventDefault();
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 0 && pinchStartRef.current.dist > 0) {
+        const ratio = dist / pinchStartRef.current.dist;
+        const next = Math.max(
+          0.35,
+          Math.min(3.0, Number((pinchStartRef.current.scale * ratio).toFixed(2)))
+        );
+        setScale(next);
+      }
+    };
+
+    container.addEventListener('wheel', handleNativeWheel, { passive: false });
+    container.addEventListener('touchmove', handleNativeTouchMove, { passive: false });
+    return () => {
+      container.removeEventListener('wheel', handleNativeWheel);
+      container.removeEventListener('touchmove', handleNativeTouchMove);
+    };
+  }, [book.id]);
 
   const handleMainTouchStart = useCallback((e: React.TouchEvent<HTMLElement>) => {
     userScrolledSinceJumpRef.current = true;
+    if (e.touches.length === 2) {
+      touchStartRef.current = null;
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchStartRef.current = {
+        dist: Math.hypot(dx, dy),
+        scale: scaleRef.current,
+      };
+      return;
+    }
+    pinchStartRef.current = null;
     if (e.touches.length !== 1) {
       touchStartRef.current = null;
       return;
@@ -676,6 +746,10 @@ export function PDFReader({
 
   const handleMainTouchEnd = useCallback(
     (e: React.TouchEvent<HTMLElement>) => {
+      if (pinchStartRef.current && e.touches.length < 2) {
+        pinchStartRef.current = null;
+        saveBookZoom(book.id, scaleRef.current);
+      }
       if (!touchStartRef.current || viewMode === 'continuous') return;
       const start = touchStartRef.current;
       touchStartRef.current = null;
@@ -700,7 +774,7 @@ export function PDFReader({
         }
       }
     },
-    [viewMode, currentPage, effectiveTotalPages, scrollToPage]
+    [viewMode, currentPage, effectiveTotalPages, scrollToPage, book.id]
   );
 
   const isRotatedSideways = rotation === 90 || rotation === 270;
@@ -727,7 +801,7 @@ export function PDFReader({
         isSelectionMode={isSelectionMode}
         selectedPagesCount={selectedPages.length}
         onPageChange={(p) => scrollToPage(p, viewMode !== 'single')}
-        onZoomChange={setScale}
+        onZoomChange={handleZoomChange}
         onFitWidth={handleFitWidth}
         onRotate={handleRotate}
         onViewModeChange={handleViewModeChange}

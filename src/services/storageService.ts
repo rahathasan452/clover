@@ -2,6 +2,7 @@ import { ReadingProgress, Bookmark, ReaderTheme, ViewMode } from '../types/reade
 
 const PROGRESS_PREFIX = 'clover_progress_';
 const BOOKMARKS_PREFIX = 'clover_bookmarks_';
+const ZOOM_PREFIX = 'clover_zoom_';
 const THEME_KEY = 'clover_theme';
 const VIEW_MODE_KEY = 'clover_view_mode';
 const METADATA_OVERRIDES_KEY = 'clover_metadata_overrides';
@@ -44,6 +45,22 @@ export function getSavedViewMode(): ViewMode {
 
 export function saveViewMode(mode: ViewMode): void {
   safeSetItem(VIEW_MODE_KEY, mode);
+}
+
+export function getSavedBookZoom(bookId: string): number | null {
+  const raw = safeGetItem(`${ZOOM_PREFIX}${bookId}`);
+  if (!raw) return null;
+  const parsed = parseFloat(raw);
+  if (Number.isFinite(parsed) && parsed >= 0.35 && parsed <= 3.0) {
+    return parsed;
+  }
+  return null;
+}
+
+export function saveBookZoom(bookId: string, scale: number): void {
+  if (!Number.isFinite(scale)) return;
+  const clamped = Math.max(0.35, Math.min(3.0, Number(scale.toFixed(2))));
+  safeSetItem(`${ZOOM_PREFIX}${bookId}`, String(clamped));
 }
 
 export function getReadingProgress(bookId: string): ReadingProgress | null {
